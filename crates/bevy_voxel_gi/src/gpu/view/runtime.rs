@@ -345,7 +345,7 @@ struct CameraState {
 }
 #[derive(PartialEq, Eq)]
 struct BindingKey {
-    scene: [BufferId; 9],
+    scene: [BufferId; 10],
     cache: [BufferId; 2],
     depth: bevy::render::render_resource::TextureViewId,
     normals: bevy::render::render_resource::TextureViewId,
@@ -1049,6 +1049,7 @@ fn render_view(
         &scene.buffers[6],
         &scene.buffers[7],
         &scene.buffers[8],
+        &scene.buffers[9],
     ];
     let group1 = [&current.tails.buffer, &camera.wave.buffer];
     let group2 = [
@@ -1251,7 +1252,7 @@ mod tests {
 
     #[test]
     fn every_view_kernel_binds_only_resources_render_view_provides() {
-        // render_view resolves group 0 from `group0` (0-11), group 1 from
+        // render_view resolves group 0 from `group0` (0-12), group 1 from
         // tails and wave (0-1), group 2 from `group2` (0-7) and its explicit
         // arms (8-24). A kernel using anything else would panic at runtime.
         let started = std::time::Instant::now();
@@ -1273,7 +1274,7 @@ mod tests {
             "trace_pixel_queue",
         ] {
             let [group0, group1, group2] = reflection.bindings(name);
-            assert!(group0.iter().all(|&b| b <= 11), "{name} group 0 {group0:?}");
+            assert!(group0.iter().all(|&b| b <= 12), "{name} group 0 {group0:?}");
             assert!(group1.iter().all(|&b| b <= 1), "{name} group 1 {group1:?}");
             assert!(group2.iter().all(|&b| b <= 24), "{name} group 2 {group2:?}");
         }

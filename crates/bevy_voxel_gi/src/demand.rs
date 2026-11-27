@@ -213,9 +213,8 @@ pub(super) fn update(
     for evidence in &evidence {
         estimate.add(evidence, near);
     }
-    let requests = estimate.requests(|page| {
-        runtime.loaded_pages.contains(&page) || runtime.empty_pages.contains(&page)
-    });
+    let requests = estimate
+        .requests(|page| runtime.loaded_pages.contains(&page) || runtime.empty.contains(page));
     if requests != demand.0.requests {
         let generation = demand.0.generation + 1;
         *demand = VoxelGiDemand(Arc::new(Ranking {

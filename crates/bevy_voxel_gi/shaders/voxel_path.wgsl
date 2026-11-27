@@ -98,6 +98,57 @@ fn note_demand(region: vec3<i32>, weight: f32, channel: u32, direction: vec3<f32
     }
     atomicAdd(&demand_tally[0], 1u);
 }
+// The table of declared-empty pages (`world/empty.rs`), read-only: slot
+// count, probe limit, two reserved, then slots of 24 words: cell x, y, z,
+// occupied (2 when every page is empty), its 512 page bits, its 2³- and
+// 4³-page block bits, padding.
+@group(0) @binding(12) var<storage, read> empty_table: array<u32>;
+const EMPTY_BASE: u32 = 0u;
+// The last cell `empty_extent` looked up for this invocation: its slot's
+// first word, or 0 when the table has no slot for it.
+var<private> empty_cell: vec3<i32> = vec3(0x7fffffff);
+var<private> empty_base: u32;
+fn empty_slot(cell: vec3<i32>) -> u32 {
+    if all(cell == empty_cell) { return empty_base; }
+    empty_cell = cell;
+    empty_base = 0u;
+    let slots = empty_table[EMPTY_BASE];
+    if slots == 0u { return 0u; }
+    let key = bitcast<vec3<u32>>(cell);
+    var slot = hash_voxel(cell) & (slots - 1u);
+    let probes = empty_table[EMPTY_BASE + 1u];
+    for (var probe = 0u; probe < probes; probe += 1u) {
+        let base = EMPTY_BASE + 4u + slot * 24u;
+        if empty_table[base + 3u] == 0u { return 0u; }
+        if empty_table[base] == key.x && empty_table[base + 1u] == key.y
+            && empty_table[base + 2u] == key.z {
+            empty_base = base;
+            return base;
+        }
+        slot = (slot + 1u) & (slots - 1u);
+    }
+    return 0u;
+}
+// How far a region missing from the directory is known empty: 0 when its
+// page is not declared empty, else the edge of the box a ray may cross as
+// air in one step: its page (32) or, when every page of the page's 8³
+// cell is declared, the cell (256).
+fn empty_extent(region: vec3<i32>) -> f32 {
+    let page = region >> vec3<u32>(1u);
+    let base = empty_slot(page >> vec3<u32>(3u));
+    if base == 0u { return 0.0; }
+    let local = bitcast<vec3<u32>>(page & vec3<i32>(7));
+    let bit = local.x + 8u * (local.y + 8u * local.z);
+    if ((empty_table[base + 4u + bit / 32u] >> (bit % 32u)) & 1u) == 0u { return 0.0; }
+    // Coarser levels (`world/empty.rs`): the whole cell, then its 4³- and
+    // 2³-page blocks, each crossed in one step when every page is empty.
+    if empty_table[base + 3u] == 2u { return 256.0; }
+    let quad = (local.x >> 2u) + 2u * ((local.y >> 2u) + 2u * (local.z >> 2u));
+    if ((empty_table[base + 22u] >> quad) & 1u) != 0u { return 128.0; }
+    let pair = (local.x >> 1u) + 4u * ((local.y >> 1u) + 4u * (local.z >> 1u));
+    if ((empty_table[base + 20u + pair / 32u] >> (pair % 32u)) & 1u) != 0u { return 64.0; }
+    return 32.0;
+}
 fn luminance(value: vec3<f32>) -> f32 {
     return dot(value, vec3(0.2126, 0.7152, 0.0722));
 }

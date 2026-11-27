@@ -62,6 +62,9 @@ struct FarCells {
 @group(constants::MATERIAL_BIND_GROUP) @binding(111)
 var<storage, read> far_cells: FarCells;
 
+// Display rays cross gaps as air (`visible_geometry`); declared emptiness
+// matters only to strict rays, which this includer does not trace.
+fn empty_extent(region: vec3<i32>) -> f32 { return 0.0; }
 // #include voxel_traversal.wgsl
 
 // The per-pixel tier's ownership test, exactly as it and discovery compute

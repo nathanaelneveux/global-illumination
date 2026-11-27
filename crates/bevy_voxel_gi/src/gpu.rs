@@ -323,7 +323,7 @@ pub(crate) struct GpuTracer {
     fixed_path_lanes: Option<u32>,
     footprint_pipeline: ComputePipeline,
     finish_footprint_pipeline: ComputePipeline,
-    footprint_bindings: Option<CachedBindings<8>>,
+    footprint_bindings: Option<CachedBindings<9>>,
     finish_footprint_bindings: Option<CachedBindings<3>>,
     #[cfg(test)]
     full_geometry_uploads_for_benchmark: bool,
@@ -349,7 +349,12 @@ pub(crate) struct GpuTracer {
     /// Demand evidence (`voxel_path.wgsl` binding 11), shared with the view
     /// passes, which read it back and clear it (`crate::demand`).
     demand_tally: UploadBuffer,
-    bindings: Option<CachedBindings<12>>,
+    /// The table of declared-empty pages (binding 12, read-only).
+    empty_table: UploadBuffer,
+    /// The declared-empty space last uploaded, and its bounds in regions.
+    empty: Option<Arc<super::world::EmptySpace>>,
+    empty_bounds: Option<(IVec3, IVec3)>,
+    bindings: Option<CachedBindings<13>>,
     /// Bound when this tracer has no resident cache. By default every face
     /// lookup misses, so paths continue explicitly (synchronous comparison
     /// backend). Diagnostics may bind another tracer's frozen cache instead.
@@ -374,6 +379,40 @@ impl GpuTracer {
             "gpu-resident"
         } else {
             "gpu-sync"
+        }
+    }
+
+    pub(crate) fn needs_empty(&self, empty: &Arc<super::world::EmptySpace>) -> bool {
+        self.empty
+            .as_ref()
+            .is_none_or(|old| !Arc::ptr_eq(old, empty))
+    }
+
+    /// Uploads the declared-empty table when it changed.
+    fn synchronize_empty(&mut self, empty: &Arc<super::world::EmptySpace>) -> Result<(), String> {
+        if !self.needs_empty(empty) {
+            return Ok(());
+        }
+        let words = empty.gpu_words();
+        self.empty_table
+            .ensure(&self.context.device, words.len() * 4)?;
+        self.context
+            .queue
+            .write_buffer(&self.empty_table.buffer, 0, &encode_words(&words));
+        self.empty = Some(Arc::clone(empty));
+        self.empty_bounds = empty.region_bounds();
+        Ok(())
+    }
+
+    /// Traversal bounds in regions: the scene's, widened to the space the
+    /// host declared empty (rays cross it as air before leaving).
+    pub(super) fn traversal_bounds(&self, scene: &TransportScene) -> (IVec3, IVec3) {
+        let geometry = (!scene.regions.is_empty())
+            .then_some((scene.top_level.minimum, scene.top_level.maximum));
+        match (geometry, self.empty_bounds) {
+            (Some(a), Some(b)) => (a.0.min(b.0), a.1.max(b.1)),
+            (Some(a), None) | (None, Some(a)) => a,
+            (None, None) => (scene.top_level.minimum, scene.top_level.maximum),
         }
     }
 
@@ -461,8 +500,8 @@ impl GpuTracer {
             ("trace_faces", 64)
         };
         let device = &context.device;
-        if device.limits().max_storage_buffers_per_shader_stage < 11 {
-            return Err("GPU transport needs eleven storage-buffer bindings".into());
+        if device.limits().max_storage_buffers_per_shader_stage < 12 {
+            return Err("GPU transport needs twelve storage-buffer bindings".into());
         }
         let (module, pipeline, footprint_pipeline, finish_footprint_pipeline) =
             scoped(device, || {
@@ -575,6 +614,13 @@ impl GpuTracer {
                 tally.ensure(device, crate::demand::TALLY_BYTES)?;
                 tally
             },
+            empty_table: {
+                let mut table = UploadBuffer::new(device, "GI declared-empty pages", storage);
+                table.ensure(device, 16)?;
+                table
+            },
+            empty: None,
+            empty_bounds: None,
             bindings: None,
             external_cache: {
                 let mut state = UploadBuffer::new(device, "GI empty resident cache", storage);
@@ -668,6 +714,7 @@ impl GpuTracer {
         let work_started = Instant::now();
         let geometry_changed = self.needs_geometry(&scene);
         self.synchronize_geometry(&scene)?;
+        self.synchronize_empty(&work.empty)?;
         self.select_quality_pipeline(work.transport.normalized(), samples)?;
         // Reconcile ownership even without rays. A retirement must remove the
         // GPU face index and live metadata, not merely the CPU slot map.
@@ -787,10 +834,10 @@ impl GpuTracer {
                 self.packed.directory.len() as u32 - 1,
                 light_count,
             ),
-            minimum: scene.top_level.minimum.extend(0),
-            maximum: scene
-                .top_level
-                .maximum
+            minimum: self.traversal_bounds(&scene).0.extend(0),
+            maximum: self
+                .traversal_bounds(&scene)
+                .1
                 .extend(sources.directional.len() as i32),
             environment: spectrum_vec(sources.environment),
             extra: Vec4::new(
@@ -901,6 +948,7 @@ impl GpuTracer {
             cache_state,
             cache_index,
             &self.demand_tally,
+            &self.empty_table,
         ];
         // Retire stale groups: never retain an obsolete, large output buffer.
         let ids = buffers.map(|buffer| buffer.buffer.id());
@@ -1261,6 +1309,7 @@ fn dispatch_footprints(tracer: &mut GpuTracer, encoder: &mut wgpu::CommandEncode
         cells,
         materials,
         lights,
+        empty_table,
         footprint_pipeline,
         finish_footprint_pipeline,
         footprint_bindings,
@@ -1284,6 +1333,7 @@ fn dispatch_footprints(tracer: &mut GpuTracer, encoder: &mut wgpu::CommandEncode
             (3, &*cells),
             (4, &*materials),
             (5, &*lights),
+            (12, &*empty_table),
             (20, &resident.footprint_tasks),
             (21, &resident.footprint_sums),
         ],
@@ -1461,7 +1511,7 @@ pub(super) mod tests {
             world::{AIR, PAGE_SIZE},
         };
         // A floor (page 0) under a ceiling two pages up (page y = 2): the page
-        // between is undeclared, then declared air.
+        // between is undeclared, then loaded as air, then declared empty.
         let slab = |solid: fn(u32) -> bool| {
             let mut page = vec![AIR; volume_len(PAGE_SIZE)];
             for z in 0..32 {
@@ -1475,24 +1525,28 @@ pub(super) mod tests {
             }
             page
         };
-        let tallied = |middle: Option<Vec<u16>>| {
+        let tallied = |middle: Option<Vec<u16>>, declared_empty: bool, at: IVec3| {
             let mut gpu = native_tracer();
             let mut pages = vec![
-                (IVec3::ZERO, slab(|y| y < 16)),
-                (IVec3::new(0, 2, 0), slab(|y| y >= 16)),
+                (at, slab(|y| y < 16)),
+                (at + IVec3::new(0, 2, 0), slab(|y| y >= 16)),
             ];
-            pages.extend(middle.map(|air| (IVec3::Y, air)));
+            pages.extend(middle.map(|air| (at + IVec3::Y, air)));
             let scene = Arc::new(TransportScene::with_page_delta(
                 &TransportScene::default(),
                 pages,
                 &[],
             ));
-            let mut probes = vec![SurfaceProbe::new(IVec3::new(16, 15, 16), 1 << 2)];
-            gpu.trace(
+            let probes = vec![SurfaceProbe::new(at * 32 + IVec3::new(16, 15, 16), 1 << 2)];
+            let mut work = TraceWork::from_probes(&probes);
+            let mut empty = super::super::world::EmptySpace::default();
+            empty.set(at + IVec3::Y, declared_empty);
+            work.empty = Arc::new(empty);
+            gpu.trace_compact(
                 scene,
                 &TransportSources::default(),
                 &VoxelGiMaterials::default(),
-                &mut probes,
+                &mut work,
                 256,
                 &Arc::new(EmissionDistribution::default()),
             )
@@ -1505,7 +1559,7 @@ pub(super) mod tests {
             let mut pages = bevy::platform::collections::HashMap::new();
             let mut heading = IVec3::ZERO;
             for slot in words[4..].chunks_exact(8).filter(|slot| slot[0] != 0) {
-                let page = crate::demand::unwrap_key(slot[0], IVec3::ZERO);
+                let page = crate::demand::unwrap_key(slot[0], at) - at;
                 *pages.entry(page).or_insert(0u32) += slot[1];
                 if page == IVec3::Y {
                     heading += IVec3::new(slot[3] as i32, slot[4] as i32, slot[5] as i32);
@@ -1516,7 +1570,7 @@ pub(super) mod tests {
         // Rays also leave the declared bounds sideways, past the column;
         // the undeclared page between takes the largest share.
         let beside = |page: &IVec3| page.xz() != IVec2::ZERO;
-        let (paths, gap, heading) = tallied(None);
+        let (paths, gap, heading) = tallied(None, false, IVec3::ZERO);
         assert!(paths > 0, "paths are counted");
         // Rays from the floor reach it heading up.
         let heading = heading.as_vec3().normalize_or_zero();
@@ -1528,10 +1582,100 @@ pub(super) mod tests {
             gap.keys().all(|page| *page == IVec3::Y || beside(page)),
             "{gap:?}"
         );
-        let (_, air, _) = tallied(Some(vec![AIR; volume_len(PAGE_SIZE)]));
+        let (_, air, _) = tallied(Some(vec![AIR; volume_len(PAGE_SIZE)]), false, IVec3::ZERO);
         assert!(
             air.keys().all(beside),
             "declared air is crossed, not tallied: {air:?}"
+        );
+        // Declared empty through the table: crossed as air like a loaded air
+        // page, and never tallied.
+        // Negative coordinates and cells other than the origin's too.
+        for at in [IVec3::ZERO, IVec3::new(-5, -3, -9), IVec3::new(17, -1, -8)] {
+            let (_, declared, _) = tallied(None, true, at);
+            assert!(
+                declared.keys().all(beside),
+                "declared empty at {at} is crossed: {declared:?}"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a native compute adapter"]
+    fn rays_cross_a_declared_empty_cell_in_one_step() {
+        use super::super::{
+            naadf::{linear_index, volume_len},
+            world::{AIR, PAGE_SIZE},
+        };
+        // A floor under a ceiling nine pages up; the whole 8³-page cell
+        // between them is declared empty (rays cross it in one step), then
+        // all of it but one page.
+        let slab = |solid: fn(u32) -> bool| {
+            let mut page = vec![AIR; volume_len(PAGE_SIZE)];
+            for i in 0..32u32.pow(3) {
+                let at = UVec3::new(i % 32, i / 32 % 32, i / 1024);
+                if solid(at.y) {
+                    page[linear_index(at, PAGE_SIZE)] = 1;
+                }
+            }
+            page
+        };
+        let floor = IVec3::new(3, -1, 4);
+        let tallied = |hole: Option<IVec3>| {
+            let mut gpu = native_tracer();
+            let scene = Arc::new(TransportScene::with_page_delta(
+                &TransportScene::default(),
+                vec![
+                    (floor, slab(|y| y < 16)),
+                    (floor + IVec3::new(0, 9, 0), slab(|y| y >= 16)),
+                ],
+                &[],
+            ));
+            let mut empty = super::super::world::EmptySpace::default();
+            empty.set_box(IVec3::ZERO, IVec3::splat(7), true, |page| {
+                Some(page) != hole
+            });
+            let probes = vec![SurfaceProbe::new(
+                floor * 32 + IVec3::new(16, 15, 16),
+                1 << 2,
+            )];
+            let mut work = TraceWork::from_probes(&probes);
+            work.empty = Arc::new(empty);
+            gpu.trace_compact(
+                scene,
+                &TransportSources::default(),
+                &VoxelGiMaterials::default(),
+                &mut work,
+                256,
+                &Arc::new(EmissionDistribution::default()),
+            )
+            .unwrap();
+            let words = super::maintenance_tests::read_words(
+                &gpu.context,
+                &gpu.demand_tally.buffer,
+                crate::demand::TALLY_BYTES as u64,
+            );
+            words[4..]
+                .chunks_exact(8)
+                .filter(|slot| slot[0] != 0)
+                .map(|slot| crate::demand::unwrap_key(slot[0], floor))
+                .collect::<Vec<_>>()
+        };
+        let inside =
+            |page: &IVec3| page.cmpge(IVec3::ZERO).all() && page.cmple(IVec3::splat(7)).all();
+        let full = tallied(None);
+        assert!(!full.iter().any(inside), "a full cell is crossed: {full:?}");
+        let hole = IVec3::new(3, 2, 4);
+        let holed = tallied(Some(hole));
+        assert!(
+            holed.contains(&hole),
+            "its undeclared page is met: {holed:?}"
+        );
+        assert!(
+            holed
+                .iter()
+                .filter(|page| inside(page))
+                .all(|page| *page == hole),
+            "{holed:?}"
         );
     }
 

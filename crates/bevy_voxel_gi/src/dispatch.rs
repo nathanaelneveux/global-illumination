@@ -44,6 +44,7 @@ pub(super) fn start_trace_task(
             || !runtime.scene.regions.is_empty(),
             |tracer| {
                 tracer.needs_geometry(&runtime.scene)
+                    || tracer.needs_empty(&runtime.empty)
                     || tracer.needs_model(&runtime.sources, &runtime.materials, runtime.transport)
             },
         );
@@ -100,6 +101,7 @@ pub(super) fn start_trace_task(
         0
     };
     selected.focus = focus;
+    selected.empty = Arc::clone(&runtime.empty);
     selected.transport_revision = field.transport_revision;
     selected.source_revision = runtime.source_revision;
     selected.stable_error = settings.stable_error();
