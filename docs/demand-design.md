@@ -221,3 +221,33 @@ more empty sky. Most of the added loads are empty space found a page at a
 time. Loading more also expands the declared bounds, so more rays meet
 undeclared space with geometry beyond it and are dropped:
 `terrain-gi`'s known-sample coverage falls from 1.00 to 0.82.
+
+## Direction hints (2026-11-27)
+
+Requests carry the rays' direction (GI `b9c243e`). The engine adapter offers,
+behind each requested chunk, the next six unknown chunks along it, stopping
+at held geometry (engine `1fa9dc7`), like the discovery raster's lookahead.
+Single runs; FLIP against the same window references as above.
+
+| Scene | No hints, floor 2e-4 | Hints, floor 2e-4 | Hints, floor 2e-5 | Reference noise |
+|---|---|---|---|---|
+| cliff | 2,195, 0.0067 | 3,317, 0.0036 | 3,699, 0.0008 | 0.0002–0.0007 |
+| cavern | 48, 0.026 | 247, 0.022 | 325, 0.0147 | 0.007–0.011 |
+| canyon | 56, 0.0066 | 125, 0.0061 | 478, 0.0054 | 0.0045–0.0055 |
+| caves | 0, 0.0096 | 0, 0.0090 | 0, 0.0092 | 0.0095 |
+| narrow torus | 0, 0.0057 | 0, 0.0058 | 48, 0.0045 | 0.0024 |
+| `terrain-gi` | 178, 0.0070 | 333, 0.0069 | 1,806, 0.0068 | 0.0064 |
+
+(Lane loads, FLIP mean.)
+
+- **Hints buy speed, not fewer loads.** Within the 5 s capture the cliff
+  gets twice as close (0.0067 to 0.0036), and with the lower floor it
+  reaches the reference's own noise. Prefetching along the rays loads
+  chunks the round trips would have reached later, or never.
+- **The loads cost memory, not time.** The lane's whole work stays at or
+  under 0.16 s, with no lane frame over 16.7 ms outside the cavern (whose
+  frames are that slow without demand too). Engine memory rises: the cliff
+  holds 37.5–45.0 MB against 28.8, `terrain-gi` 86–110 MB against 83, for
+  nothing visible there.
+- Hints with the lower floor are the first variant at or near the
+  reference on every scene where demand matters.
