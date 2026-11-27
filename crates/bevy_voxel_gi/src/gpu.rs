@@ -1537,6 +1537,64 @@ pub(super) mod tests {
 
     #[test]
     #[ignore = "requires a native compute adapter"]
+    fn rays_cross_and_hit_uniform_pages_packed_as_one_entry() {
+        use super::super::{
+            naadf::volume_len,
+            world::{AIR, PAGE_SIZE},
+        };
+        // A column at negative coordinates: a solid floor page, four air
+        // pages, a solid ceiling page, all uniform, so each is one page
+        // entry. Rays from the floor cross the air and hit the ceiling:
+        // nothing inside the column is undeclared.
+        let at = IVec3::new(-7, -3, -12);
+        let pages = (0..6)
+            .map(|y| {
+                let value = if y == 0 || y == 5 { 4 } else { AIR };
+                (at + IVec3::Y * y, vec![value; volume_len(PAGE_SIZE)])
+            })
+            .collect();
+        let scene = Arc::new(TransportScene::with_page_delta(
+            &TransportScene::default(),
+            pages,
+            &[],
+        ));
+        let mut gpu = native_tracer();
+        let mut probes = vec![SurfaceProbe::new(at * 32 + IVec3::new(16, 31, 16), 1 << 2)];
+        gpu.trace(
+            scene,
+            &TransportSources::default(),
+            &VoxelGiMaterials::default(),
+            &mut probes,
+            256,
+            &Arc::new(EmissionDistribution::default()),
+        )
+        .unwrap();
+        assert_eq!(
+            gpu.packed.entry_counts(),
+            (0, 6),
+            "six page entries, no regions"
+        );
+        let words = super::maintenance_tests::read_words(
+            &gpu.context,
+            &gpu.demand_tally.buffer,
+            crate::demand::TALLY_BYTES as u64,
+        );
+        let tallied: Vec<_> = words[4..]
+            .chunks_exact(8)
+            .filter(|slot| slot[0] != 0)
+            .map(|slot| crate::demand::unwrap_key(slot[0], at))
+            .collect();
+        assert!(
+            tallied.iter().all(|page| page.xz() != at.xz()),
+            "rays crossed the column's pages: {tallied:?}"
+        );
+        // Sideways rays leave the column's bounds, so some are tallied: the
+        // traversal ran.
+        assert!(!tallied.is_empty());
+    }
+
+    #[test]
+    #[ignore = "requires a native compute adapter"]
     fn error_scopes_are_thread_local() {
         // GI validates its pipelines inside error scopes on worker threads
         // while Bevy's pipeline cache does the same on its own. Shared scope
