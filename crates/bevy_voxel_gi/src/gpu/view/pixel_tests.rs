@@ -256,6 +256,7 @@ impl Far {
             &scene.buffers[5],
             &scene.buffers[6],
             &scene.buffers[7],
+            &scene.buffers[8],
         ];
         let make = |pipeline: &ComputePipeline, sets: &[Vec<u32>; 3]| -> Vec<BindGroup> {
             sets.iter()

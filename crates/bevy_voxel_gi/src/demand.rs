@@ -1,7 +1,149 @@
 //! Where GI needs geometry: the undeclared pages its light would use, for
 //! hosts that choose what to load.
+//!
+//! GI's rays are the evidence. When a strict ray stops at undeclared space
+//! (unknown, or sky assumed because nothing declared lies beyond), the path
+//! estimator adds the light that sample carries to that page; the display
+//! sun does the same for the first undeclared page it lit through
+//! (`voxel_path.wgsl`, binding 11). The view passes read that tally back and
+//! clear it a few times a second (`gpu::view::evidence`). Here it decays into
+//! a running share of all traced light per page, and the undeclared pages
+//! with the largest shares become the requests.
+use bevy::platform::collections::HashMap;
 use bevy::prelude::*;
 use std::sync::Arc;
+
+use super::world::PAGE_EDGE;
+
+/// Slots in the GPU tally (`DEMAND_SLOTS` in `voxel_path.wgsl`).
+pub(crate) const TALLY_SLOTS: usize = 4096;
+/// The tally's size: four header words, then four words per slot.
+pub(crate) const TALLY_BYTES: usize = 16 + TALLY_SLOTS * 16;
+/// Fixed-point scale of tallied weights (`DEMAND_SCALE`).
+const SCALE: f32 = 64.0;
+/// One path in this many is counted (`voxel_path.wgsl`, `advance_path`).
+const PATH_SAMPLING: f32 = 64.0;
+/// The share of traced light a page needs to be requested.
+const FLOOR: f32 = 2e-4;
+/// Requests published at most.
+const MAX_REQUESTS: usize = 1024;
+/// What one readback's estimate keeps of the last (about a 1 s half-life at
+/// four readbacks a second).
+const DECAY: f32 = 0.84;
+
+/// One readback of the GPU tally: header counters and occupied slots (key,
+/// path weight, sun weight).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Evidence {
+    pub overflow: u32,
+    pub paths: u32,
+    pub corners: u32,
+    pub pages: Vec<(u32, u32, u32)>,
+}
+
+/// The page a tally key names: its coordinates are stored modulo 2048
+/// (x) and 1024 (y, z), so take the one nearest `near`.
+pub(crate) fn unwrap_key(key: u32, near: IVec3) -> IVec3 {
+    let wrap = |stored: u32, bits: u32, near: i32| {
+        let modulus = 1i32 << bits;
+        let delta = (stored as i32 - near).rem_euclid(modulus);
+        near + if delta >= modulus / 2 {
+            delta - modulus
+        } else {
+            delta
+        }
+    };
+    IVec3::new(
+        wrap(key & 2047, 11, near.x),
+        wrap(key >> 11 & 1023, 10, near.y),
+        wrap(key >> 21 & 1023, 10, near.z),
+    )
+}
+
+/// The running estimate the requests come from.
+#[derive(Default)]
+pub(crate) struct Estimate {
+    /// Per page: decayed path weight and sun weight (tally units).
+    pages: HashMap<IVec3, (f32, f32)>,
+    /// Decayed counted paths and sun corners.
+    paths: f32,
+    corners: f32,
+    /// Tallies that found no slot, decayed (diagnostics).
+    overflow: f32,
+}
+
+impl Estimate {
+    fn add(&mut self, evidence: &Evidence, near: IVec3) {
+        for value in self.pages.values_mut() {
+            value.0 *= DECAY;
+            value.1 *= DECAY;
+        }
+        self.paths = self.paths * DECAY + evidence.paths as f32;
+        self.corners = self.corners * DECAY + evidence.corners as f32;
+        self.overflow = self.overflow * DECAY + evidence.overflow as f32;
+        for &(key, path, sun) in &evidence.pages {
+            let value = self.pages.entry(unwrap_key(key, near)).or_default();
+            value.0 += path as f32;
+            value.1 += sun as f32;
+        }
+    }
+
+    /// Undeclared pages above the floor, most needed first. Forgets pages
+    /// far below it. A page's need is its share of the traced light: of all
+    /// paths, and of all sun corners, the fraction that depended on it.
+    fn requests(&mut self, declared: impl Fn(IVec3) -> bool) -> Vec<PageRequest> {
+        let mut requests = Vec::new();
+        let paths = self.paths.max(1.0) * PATH_SAMPLING * SCALE;
+        let corners = self.corners.max(1.0) * SCALE;
+        self.pages.retain(|&page, &mut (path, sun)| {
+            let need = path / paths + sun / corners;
+            if need >= FLOOR && !declared(page) {
+                requests.push(PageRequest { page, need });
+            }
+            need >= FLOOR * 0.01
+        });
+        requests.sort_unstable_by(|a, b| {
+            b.need
+                .total_cmp(&a.need)
+                .then(a.page.to_array().cmp(&b.page.to_array()))
+        });
+        requests.truncate(MAX_REQUESTS);
+        requests
+    }
+}
+
+/// Folds new evidence into the estimate and republishes the requests.
+pub(super) fn update(
+    runtime: Res<super::VoxelGiRuntime>,
+    view: Option<Res<super::gpu::view::ViewTransport>>,
+    demand: Option<ResMut<VoxelGiDemand>>,
+    mut estimate: Local<Estimate>,
+) {
+    let (Some(view), Some(mut demand)) = (view, demand) else {
+        return;
+    };
+    let evidence = std::mem::take(&mut *view.2.lock().unwrap());
+    let Some(camera) = runtime.cameras.first() else {
+        return;
+    };
+    if evidence.is_empty() {
+        return;
+    }
+    let near = camera.div_euclid(Vec3::splat(PAGE_EDGE as f32)).as_ivec3();
+    for evidence in &evidence {
+        estimate.add(evidence, near);
+    }
+    let requests = estimate.requests(|page| {
+        runtime.loaded_pages.contains(&page) || runtime.empty_pages.contains(&page)
+    });
+    if requests != demand.0.requests {
+        let generation = demand.0.generation + 1;
+        *demand = VoxelGiDemand(Arc::new(Ranking {
+            generation,
+            requests,
+        }));
+    }
+}
 
 /// The undeclared pages GI's light would use, most needed first.
 ///
@@ -55,5 +197,72 @@ impl VoxelGiDemand {
     /// Undeclared pages worth loading, most needed first (at most 1,024).
     pub fn requests(&self) -> &[PageRequest] {
         &self.0.requests
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(page: IVec3) -> u32 {
+        let page = page.as_uvec3();
+        0x8000_0000 | (page.x & 2047) | ((page.y & 1023) << 11) | ((page.z & 1023) << 21)
+    }
+
+    #[test]
+    fn tally_keys_unwrap_to_the_page_nearest_the_camera() {
+        for page in [
+            IVec3::ZERO,
+            IVec3::new(-3, -1, -700),
+            IVec3::new(5000, 40, -9000),
+        ] {
+            for offset in [IVec3::ZERO, IVec3::new(-200, 100, 300), IVec3::splat(400)] {
+                assert_eq!(
+                    unwrap_key(key(page), page + offset),
+                    page,
+                    "{page} {offset}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn requests_rank_undeclared_shares_above_the_floor_and_decay() {
+        let mut estimate = Estimate::default();
+        // 64 counted paths stand for 4,096; a weight of 64 is one sample.
+        let sample = SCALE as u32;
+        let evidence = Evidence {
+            paths: 64,
+            corners: 100,
+            pages: vec![
+                (key(IVec3::X), 40 * sample, 0),     // 1% of paths
+                (key(IVec3::Y), sample / 2, 0),      // under the floor (0.01%)
+                (key(IVec3::Z), 0, 10 * sample),     // 10% of sun corners
+                (key(IVec3::NEG_X), 80 * sample, 0), // declared since
+            ],
+            ..default()
+        };
+        estimate.add(&evidence, IVec3::ZERO);
+        let requests = estimate.requests(|page| page == IVec3::NEG_X);
+        let pages: Vec<_> = requests.iter().map(|r| r.page).collect();
+        assert_eq!(pages, [IVec3::Z, IVec3::X]);
+        assert!((requests[0].need - 0.1).abs() < 1e-4, "{requests:?}");
+        assert!(
+            (requests[1].need - 40.0 / 4096.0).abs() < 1e-4,
+            "{requests:?}"
+        );
+        // With no new evidence for a page, its share holds while the counts
+        // decay with it; a page seen once among fresh paths fades.
+        for _ in 0..40 {
+            estimate.add(
+                &Evidence {
+                    paths: 64,
+                    corners: 100,
+                    ..default()
+                },
+                IVec3::ZERO,
+            );
+        }
+        assert!(estimate.requests(|_| false).is_empty());
     }
 }

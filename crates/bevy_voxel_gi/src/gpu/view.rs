@@ -5,6 +5,7 @@
 use super::*;
 use bevy::render::extract_resource::ExtractResource;
 use std::sync::Mutex;
+mod evidence;
 mod runtime;
 mod timing;
 pub use runtime::ViewReceipts;
@@ -27,7 +28,12 @@ pub(crate) fn pixel_output_bytes(viewport: UVec2, cell: u32) -> u64 {
 
 #[derive(Resource, Clone, Default, ExtractResource)]
 #[extract_app(bevy::render::RenderApp)]
-pub(crate) struct ViewTransport(pub Option<SceneBindings>, pub Arc<Mutex<Vec<ViewChange>>>);
+pub(crate) struct ViewTransport(
+    pub Option<SceneBindings>,
+    pub Arc<Mutex<Vec<ViewChange>>>,
+    /// Demand evidence read back by the view passes, for `crate::demand`.
+    pub Arc<Mutex<Vec<crate::demand::Evidence>>>,
+);
 
 #[derive(Clone)]
 pub(crate) struct ViewChange {
@@ -38,8 +44,9 @@ pub(crate) struct ViewChange {
 #[derive(Clone)]
 pub(crate) struct SceneBindings {
     pub(super) params: GpuParams,
-    /// Directory, regions, cells, materials, lights, emitters, cache, index.
-    pub(super) buffers: [Buffer; 8],
+    /// Directory, regions, cells, materials, lights, emitters, cache, index,
+    /// demand evidence.
+    pub(super) buffers: [Buffer; 9],
     pub(super) cache: Option<CacheBinding>,
 }
 
@@ -126,6 +133,7 @@ impl GpuTracer {
                 &self.emitters,
                 cache,
                 index,
+                &self.demand_tally,
             ]
             .map(|buffer| buffer.buffer.clone()),
         })

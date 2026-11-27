@@ -179,6 +179,7 @@ impl Plugin for VoxelGiPlugin {
                     start_scene_task,
                     apply_trace_task,
                     start_trace_task,
+                    demand::update,
                     telemetry::finish_frame,
                 )
                     .chain()

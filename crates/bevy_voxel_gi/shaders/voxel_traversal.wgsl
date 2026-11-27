@@ -11,6 +11,14 @@ struct RayResult {
     status: u32, // 0 escaped, 1 hit, 2 unknown, 3 cut at the diffuse reach
     normal: vec3<f32>,
 }
+// `material` of a strict ray that stopped at a region missing from the
+// directory (undeclared space): `voxel` holds that region's coordinates and
+// `status` says whether declared geometry lay beyond it (2) or not (0).
+const UNDECLARED: u32 = 0xfffffffeu;
+// The first missing region a `visible_geometry` ray crossed as air, for
+// demand (`gap_crossed` says whether there was one). Reset by every trace.
+var<private> gap_region: vec3<i32>;
+var<private> gap_crossed: bool;
 
 // Exact voxel-axis normals. Quantized prepass normals must first select their
 // dominant axis; a miss has no normal and returns the inactive face sentinel.
@@ -125,6 +133,7 @@ fn trace_domain(origin: vec3<f32>, direction: vec3<f32>, max_distance: f32, visi
 // As `trace_domain`, stopping after `max_steps` traversal steps with status 2.
 fn trace_domain_limited(origin: vec3<f32>, direction: vec3<f32>, max_distance: f32, visible_geometry: bool, max_steps: u32) -> RayResult {
     var result: RayResult;
+    gap_crossed = false;
     var near = -1e30;
     var far = 1e30;
     var normal = vec3(0.0);
@@ -158,6 +167,10 @@ fn trace_domain_limited(origin: vec3<f32>, direction: vec3<f32>, max_distance: f
             let index = lookup_region(region);
             if index == 0xffffffffu {
                 if visible_geometry {
+                    if !gap_crossed {
+                        gap_crossed = true;
+                        gap_region = region;
+                    }
                     let advance = advance_box(position, direction, region, vec3(0), vec3(0), 16.0);
                     distance += advance.w;
                     position += direction * advance.w;
@@ -165,6 +178,8 @@ fn trace_domain_limited(origin: vec3<f32>, direction: vec3<f32>, max_distance: f
                     continue;
                 }
                 result.status = select(0u, 2u, geometry_ahead(position, direction, max_distance - distance));
+                result.material = UNDECLARED;
+                result.voxel = region;
                 return result;
             }
             metadata = regions[index];

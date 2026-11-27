@@ -124,6 +124,7 @@ fn view_paths_with_depth(
         &gpu.emitters,
         state,
         index,
+        &gpu.demand_tally,
     ];
     let entries: Vec<_> = bindings
         .iter()

@@ -346,7 +346,10 @@ pub(crate) struct GpuTracer {
     tasks: UploadBuffer,
     task_bytes: Vec<u8>,
     output: UploadBuffer,
-    bindings: Option<CachedBindings<11>>,
+    /// Demand evidence (`voxel_path.wgsl` binding 11), shared with the view
+    /// passes, which read it back and clear it (`crate::demand`).
+    demand_tally: UploadBuffer,
+    bindings: Option<CachedBindings<12>>,
     /// Bound when this tracer has no resident cache. By default every face
     /// lookup misses, so paths continue explicitly (synchronous comparison
     /// backend). Diagnostics may bind another tracer's frozen cache instead.
@@ -458,8 +461,8 @@ impl GpuTracer {
             ("trace_faces", 64)
         };
         let device = &context.device;
-        if device.limits().max_storage_buffers_per_shader_stage < 10 {
-            return Err("GPU transport needs ten storage-buffer bindings".into());
+        if device.limits().max_storage_buffers_per_shader_stage < 11 {
+            return Err("GPU transport needs eleven storage-buffer bindings".into());
         }
         let (module, pipeline, footprint_pipeline, finish_footprint_pipeline) =
             scoped(device, || {
@@ -563,6 +566,15 @@ impl GpuTracer {
                 "GI face estimates",
                 BufferUsages::STORAGE | BufferUsages::COPY_SRC,
             ),
+            demand_tally: {
+                let mut tally = UploadBuffer::new(
+                    device,
+                    "GI demand evidence",
+                    storage | BufferUsages::COPY_SRC,
+                );
+                tally.ensure(device, crate::demand::TALLY_BYTES)?;
+                tally
+            },
             bindings: None,
             external_cache: {
                 let mut state = UploadBuffer::new(device, "GI empty resident cache", storage);
@@ -888,6 +900,7 @@ impl GpuTracer {
             &self.emitters,
             cache_state,
             cache_index,
+            &self.demand_tally,
         ];
         // Retire stale groups: never retain an obsolete, large output buffer.
         let ids = buffers.map(|buffer| buffer.buffer.id());
@@ -1438,6 +1451,74 @@ pub(super) mod tests {
             after[0].stats().second_moment[0]
         );
         assert!(before[0].stats().radiance[0].max_element() > 0.1);
+    }
+
+    #[test]
+    #[ignore = "requires a native compute adapter"]
+    fn rays_that_stop_at_undeclared_space_tally_its_page() {
+        use super::super::{
+            naadf::{linear_index, volume_len},
+            world::{AIR, PAGE_SIZE},
+        };
+        // A floor (page 0) under a ceiling two pages up (page y = 2): the page
+        // between is undeclared, then declared air.
+        let slab = |solid: fn(u32) -> bool| {
+            let mut page = vec![AIR; volume_len(PAGE_SIZE)];
+            for z in 0..32 {
+                for y in 0..32 {
+                    for x in 0..32 {
+                        if solid(y) {
+                            page[linear_index(UVec3::new(x, y, z), PAGE_SIZE)] = 1;
+                        }
+                    }
+                }
+            }
+            page
+        };
+        let tallied = |middle: Option<Vec<u16>>| {
+            let mut gpu = native_tracer();
+            let mut pages = vec![
+                (IVec3::ZERO, slab(|y| y < 16)),
+                (IVec3::new(0, 2, 0), slab(|y| y >= 16)),
+            ];
+            pages.extend(middle.map(|air| (IVec3::Y, air)));
+            let scene = Arc::new(TransportScene::with_page_delta(
+                &TransportScene::default(),
+                pages,
+                &[],
+            ));
+            let mut probes = vec![SurfaceProbe::new(IVec3::new(16, 15, 16), 1 << 2)];
+            gpu.trace(
+                scene,
+                &TransportSources::default(),
+                &VoxelGiMaterials::default(),
+                &mut probes,
+                256,
+                &Arc::new(EmissionDistribution::default()),
+            )
+            .unwrap();
+            let words = super::maintenance_tests::read_words(
+                &gpu.context,
+                &gpu.demand_tally.buffer,
+                crate::demand::TALLY_BYTES as u64,
+            );
+            let mut pages = bevy::platform::collections::HashMap::new();
+            for slot in words[4..].chunks_exact(4).filter(|slot| slot[0] != 0) {
+                let page = crate::demand::unwrap_key(slot[0], IVec3::ZERO);
+                *pages.entry(page).or_insert(0u32) += slot[1];
+            }
+            (words[1], pages)
+        };
+        let (paths, gap) = tallied(None);
+        assert!(paths > 0, "paths are counted");
+        let between = gap.get(&IVec3::Y).copied().unwrap_or(0);
+        let total: u32 = gap.values().sum();
+        assert!(between > 0 && between == total, "{gap:?}");
+        let (_, air) = tallied(Some(vec![AIR; volume_len(PAGE_SIZE)]));
+        assert!(
+            air.is_empty(),
+            "declared air is crossed, not tallied: {air:?}"
+        );
     }
 
     #[test]
