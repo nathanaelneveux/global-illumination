@@ -2,8 +2,7 @@
 
 Branch `explore/demand-rays`, from `explore/demand-selectivity` (`a6ce5df`).
 The belief design it replaces, with its results, is
-`docs/history/demand-belief.md`. Written 2026-11-27; nothing here is measured
-yet.
+`docs/history/demand-belief.md`. Written 2026-11-27; results at the end.
 
 ## What the belief prototype taught us
 
@@ -125,3 +124,39 @@ included) and evicts by its own policy.
 - Material improvement: on cliff, cavern and torus, `gi` closes at least 90%
   of `off`'s gap to the reference, with fewer loads than the belief
   prototype on every fixture.
+
+## Results (engine, 2026-11-27)
+
+GI `2365929` with voxel_engine `experiment/gi-belief-demand` (`1ec68a5`,
+adapter unchanged). Radius 16 (`terrain-gi` 32), 1440p offscreen, single
+runs, Apple M4. FLIP mean is against `window` (the whole view window loaded)
+on the same GI, so the reference now gets held air as air; its repeat sets
+the noise. Lane loads are chunks the ambient lane loaded for demand.
+
+| Scene | Lane loads: belief / rays (window) | FLIP: no demand / rays / reference repeat |
+|---|---|---|
+| cliff, sun behind | 1,568 / 2,196 (6,381) | 0.54 / 0.0068 / 0.0002 |
+| cavern lit through shafts | 137 / 48 (3,953) | 0.105 / 0.026 / 0.0071 |
+| canyon | 142 / 56 (4,233) | 0.013 / 0.0066 / 0.0045 |
+| spaghetti caves, lamps | 1,573 / 0 (5,735) | 0.0099 / 0.0097 / 0.0093 |
+| narrow torus (tube 12, hole 512) | — / 0 (3,515) | 0.0057 / 0.0056 / 0.0023 |
+| `terrain-gi` | 1,578 / 178 (9,507) | 0.0070 / 0.0068 / not run |
+
+- **Declared air reaches the tracer.** The cavern reference now matches
+  physics: unlit floor at 2.3% and ceiling at 4.0% of a sunlit pool,
+  neutral grey, local noise 0.10 (it was 0.45, near-black). `interactive_coverage`
+  at 5 s is not a usable gauge here: it was about 0.45 before and after.
+- **Waste is gone where nothing is needed:** caves and the narrow torus load
+  nothing, `terrain-gi` 178 instead of 1,578, with captures unchanged.
+- **The cliff's shadow is found** (98.8% of the gap closed), but most of its
+  2,196 loads are empty sky: declared empties rose from 1,668 to 3,614.
+  Only the host can prove that space empty without loading it.
+- **The cavern and canyon close 80% and 76% of the gap,** short of the 90%
+  target. Single runs at 5 s; not yet repeated or settled longer.
+- **Costs found.** Declared emptiness is eight empty regions per page:
+  the cliff's packed geometry is 3.27 MB with demand against 1.69 without.
+  Rays leaving the host's window produce requests it never loads (22,479
+  published over the cliff run), and samples that cross undeclared space
+  toward declared geometry are dropped: the cliff's coverage fell to 0.78.
+
+Raw runs: `target/demand-rays/` (`run.sh`, `stats.py`, `flip.sh`).
