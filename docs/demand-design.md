@@ -84,8 +84,14 @@ regions per page.
 
 ## State: `PageKnowledge` (`world/knowledge.rs`)
 
-The scene builds it in `with_page_contents`, from the `PageVoxels` its
-worker already holds.
+GI's runtime owns it, and it changes only where declarations land:
+- each scene build returns the faces of the pages it sampled, computed
+  from the `PageVoxels` its worker already holds, and publication records
+  them for pages still loaded;
+- ingestion applies emptiness boxes and unloads.
+
+Keeping it out of `TransportScene` means a knowledge-only change, such as
+a box of empty space, needs no scene publication.
 - **Per declared page:** two bits per face, recording whether the face's
   boundary slab holds air and whether it holds solid. A face is *open*
   (light crosses it), *crossed* (a surface leaves the page there) or
@@ -108,22 +114,25 @@ cannot oscillate with the view.
 - the suns: direction and share;
 - `cache_radius` and `reach`.
 
-1. **Seeds.** Declared pages with an open face, either within
-   `cache_radius + 32` of a camera (weight 1, all directions: world-cache
-   receivers and the next turn) or in a camera's view cone within `reach`
-   (weighted by projected screen share). With nothing declared yet, the
-   camera page seeds the ranking (cold start).
-2. **Portal flood.** Best-first from each seed. Relevance is `W · Ω`, with
-   `Ω = min(1, 32² / (π d²))`. The flood leaves a page only through an
-   open face, only radially outward, and ends at `reach`. Buried pages are
-   never entered.
+1. **Seeds.** Declared pages with an open face, weighted by their
+   projected screen share inside a camera's view cone within `reach`, or
+   a quarter of it (`BOUNCE`) within `cache_radius + 32` but out of view:
+   those reach the picture only through bounce. Each camera's own page
+   also seeds, at a probe's weight (the cold start).
+2. **Portal flood.** Best-first from all seeds at once. The flood leaves a
+   page only through an open face, and only radially away from the seed
+   its front came from (a line-of-sight bound). It ends at `reach`, or
+   where that seed's light falls below the floor. Buried pages are never
+   entered. A page is settled once, so the flood only decides *what* light
+   reaches. Need is summed afterwards over seed clusters (4³ pages), as
+   `W · Ω` with `Ω = min(1, 32² / (π d²))`.
 
    | Belief | What the flood does |
    |---|---|
    | `Geometry` | adds to the page's `need`, continues |
    | `Empty` | continues |
    | `Expected` | requests it and stops |
-   | `Open` | continues at ×0.9 per page |
+   | `Open` | continues at ×0.9 per page; probed within `cache_radius + 32` of a camera |
 
 3. **Sun columns.** For each seed page and sun, walk pages toward the sun
    up to 768 voxels. The walk ends at a uniform solid page. An `Expected`
