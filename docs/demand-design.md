@@ -1,0 +1,187 @@
+# Geometry demand: belief about undeclared space (design, exploration)
+
+Combines three parallel designs from 2026-11-26 (kept under
+`target/demand-design/`):
+- `feedback.md`: evidence from GI's rays.
+- `knowledge.md`: a reach flood over known pages.
+- `open.md`: belief about undeclared pages, by Fable 5.2.
+
+It is written against GI `e3b4d1f` and voxel_engine `3e02efb`. Nothing
+here is measured yet.
+
+## Why 0.2's demand loads without changing the picture
+
+`VoxelGiDemand` ranks pages by distance from the cameras and along each
+sun's shadow column, whatever the pages hold. On `terrain-gi` the engine's
+ambient lane loaded 4,841 chunks from it and GI's packed geometry doubled
+(3.4 to 7.4 MB), with no visible change in a still view. Terrain
+`classify` leaves only chunk rows −1..1 unproven, and those rows split
+about evenly:
+- buried stone, which no light reaches;
+- air, which no light hits;
+- surface, mostly seen at grazing angles.
+
+A load changes the light only if the page holds a surface that light
+meets. The ranking should be:
+
+> need = relevance (how much visible light passes the page)
+>      × belief (how likely the page holds a surface)
+
+Today GI has no state for belief, and it guesses about undeclared space
+in four different places:
+
+| Where | An undeclared page counts as |
+|---|---|
+| `demand.rs` | wanted if near a camera or a sun column |
+| strict rays (`trace_domain_limited`) | unknown if `geometry_ahead`, else sky |
+| display sun, far tier | air |
+| engine `forward` (`inside && occupied`) | held air is never declared, so it looks unknown too |
+
+The last row has a visible cost of its own. A strict ray that crosses held
+but undeclared air, with geometry beyond it, is dropped as unknown. This
+affects bounce across valleys and rooms, and sun at bounce points.
+
+## Ownership (all three designs agree)
+
+- **The host owns residency and proofs.** It loads what GI requests, in
+  order. It declares what it holds, emptiness included. It evicts the
+  lowest `need` first.
+- **The scene owns knowledge and belief,** derived only from
+  declarations.
+- **Demand owns the ranking,** computed by a pure function on a worker.
+- **The tracer only reads.**
+
+The host never sees cameras, suns, radii or units. A `need` value is only
+compared with other needs.
+
+## Contract
+
+```rust
+// VoxelGiInput, additions
+pub fn pages_empty(&mut self, min: IVec3, max: IVec3);   // known to hold nothing
+pub fn pages_unknown(&mut self, min: IVec3, max: IVec3); // no longer vouched for
+
+// VoxelGiDemand replaces 0.2's new/priority/pages/limit/cameras/suns
+#[derive(Resource, Clone, Default)]
+pub struct VoxelGiDemand(Arc<Ranking>);
+impl VoxelGiDemand {
+    pub fn generation(&self) -> u64;         // changes when requests change
+    pub fn requests(&self) -> &[PageRequest]; // undeclared pages, most needed first
+    pub fn need(&self, page: IVec3) -> f32;  // a declared page's share; 0 = unused
+}
+pub struct PageRequest { pub page: IVec3, pub need: f32 }
+```
+
+A host answers a request through ordinary declaration:
+- `page_loaded` if the page holds anything;
+- `pages_empty` if it doesn't, eagerly and by the box. The engine proves
+  air for an 8³-chunk cell at a time.
+
+Known-empty costs GI one bit per page, with no regions and no source
+samples. That matters because GI publishes its whole scene on every
+change. A and B instead declared air through `page_loaded`, which costs 8
+regions per page.
+
+## State: `PageKnowledge` (`world/knowledge.rs`)
+
+The scene builds it in `with_page_contents`, from the `PageVoxels` its
+worker already holds.
+- **Per declared page:** two bits per face, recording whether the face's
+  boundary slab holds air and whether it holds solid. A face is *open*
+  (light crosses it), *crossed* (a surface leaves the page there) or
+  *closed*.
+- **Empty pages:** a bit mask, one per 8³-page cell.
+- **`belief(page)`** returns one of:
+  - `Geometry(faces)`: declared;
+  - `Empty`: known empty, or declared as uniform air;
+  - `Expected`: undeclared, with a declared neighbour whose shared face is
+    crossed;
+  - `Open`: anything else undeclared.
+
+Belief follows from declarations alone, never from the camera, so it
+cannot oscillate with the view.
+
+## Ranking: `demand/rank.rs`
+
+`fn rank(knowledge, basis) -> Ranking`. The basis holds:
+- the cameras: position, forward, field of view, viewport share;
+- the suns: direction and share;
+- `cache_radius` and `reach`.
+
+1. **Seeds.** Declared pages with an open face, either within
+   `cache_radius + 32` of a camera (weight 1, all directions: world-cache
+   receivers and the next turn) or in a camera's view cone within `reach`
+   (weighted by projected screen share). With nothing declared yet, the
+   camera page seeds the ranking (cold start).
+2. **Portal flood.** Best-first from each seed. Relevance is `W · Ω`, with
+   `Ω = min(1, 32² / (π d²))`. The flood leaves a page only through an
+   open face, only radially outward, and ends at `reach`. Buried pages are
+   never entered.
+
+   | Belief | What the flood does |
+   |---|---|
+   | `Geometry` | adds to the page's `need`, continues |
+   | `Empty` | continues |
+   | `Expected` | requests it and stops |
+   | `Open` | continues at ×0.9 per page |
+
+3. **Sun columns.** For each seed page and sun, walk pages toward the sun
+   up to 768 voxels. The walk ends at a uniform solid page. An `Expected`
+   page is requested and ends the walk. An `Open` page becomes a *probe*
+   request at a 0.05 weight, ranked last. Probes find casters that have no
+   surface connection to anything declared.
+4. **Requests** are undeclared pages with `need ≥ 1e-4`, sorted and capped
+   at 1,024. Declared pages keep their need down to a quarter of that, for
+   hysteresis.
+
+**Cadence.** `track_cameras` compares a quantized basis (camera page,
+forward to about 10°, sun to about 1°) and the knowledge stamp. On a
+change, with no ranking already in flight, it spawns one. It publishes the
+result only when it differs. There is no GPU work and no per-frame page
+work.
+
+## Staging
+
+1. **Prototype on this branch:** belief, ranking and contract. The tracer
+   is unchanged, so light changes only through geometry that gets loaded.
+2. **Unknown rule, measured separately.** `Expected` pages become sentinel
+   directory entries, and strict rays that reach one are excluded. Every
+   other missing region is crossed as air, and `geometry_ahead` is deleted.
+   This fixes the held-air exclusion and the sky leaking through expected
+   rock. It must not ship before hosts declare emptiness.
+3. **Ray evidence (design A),** if the seeds waste loads. A GPU tally of
+   rays per page replaces the solid-angle seed weights, behind the same
+   contract.
+
+## Risks
+
+- **The prior only follows surfaces.** Asteroid and ship shadows have no
+  surface path to anything declared. Only probes, or coarse declarations
+  the host makes (`PageSample::coarse`), find them.
+- **Seeds ignore occlusion.** A frustum page behind a hill seeds requests
+  behind that hill, bounded only by reach and the need floor.
+- **Flat `terrain-gi` may not discriminate.** Verification needs fixtures
+  where offscreen geometry decides the picture.
+
+## Verification
+
+- **GI unit tests:**
+  - buried pages are never requested;
+  - above flat ground the page is `Open`, beside it `Expected`;
+  - a cave requests its unseen walls;
+  - a sun column stops at rock and probes open air last;
+  - a dig requests what lies behind the wall;
+  - two cameras form a union;
+  - a teleport bumps the generation.
+- **Engine:** GI on a path patch, with the adapter on an engine branch.
+  Pair `sphere` (engine `main`, GI 0.2) against `belief` on:
+  - `terrain-gi`: chunks generated, packed geometry, accounted MB, p99,
+    FLIP;
+  - `terrain-gi-turn`: `recovery_s` and a turn-back.
+
+  Then compare on fixtures that put geometry offscreen: a low sun behind
+  the camera, a valley, tunnels.
+- **Material improvement:** `belief` keeps at least 90% of `sphere`'s gain
+  with at most 25% of its generated chunks, and p99 stays within paired
+  noise. A fixture where `sphere` gains nothing over no demand doesn't
+  discriminate between them and is replaced.
