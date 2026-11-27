@@ -18,19 +18,17 @@ use std::time::Instant;
 /// camera moving back and forth across it does not churn pages.
 const RECEIVER_HYSTERESIS: f32 = PAGE_EDGE as f32;
 
-/// The active `VoxelGiCamera`s this frame, read once: residency, demand,
-/// scene builds and dispatch all rank by `runtime.cameras`.
+/// The active `VoxelGiCamera`s this frame, read once: residency, scene
+/// builds and dispatch all rank by `runtime.cameras`.
 pub(super) fn track_cameras(
     mut runtime: ResMut<VoxelGiRuntime>,
-    settings: Res<super::VoxelGiSettings>,
-    cameras: Query<(&Camera, &GlobalTransform, Option<&Projection>), With<super::VoxelGiCamera>>,
+    cameras: Query<(&Camera, &GlobalTransform), With<super::VoxelGiCamera>>,
     plain: Query<&Camera, (With<Camera3d>, Without<super::VoxelGiCamera>)>,
-    demand: Option<ResMut<super::VoxelGiDemand>>,
 ) {
     let active = cameras
         .iter()
-        .filter(|(camera, _, _)| camera.is_active)
-        .map(|(_, transform, _)| transform.translation());
+        .filter(|(camera, _)| camera.is_active)
+        .map(|(_, transform)| transform.translation());
     if !runtime.cameras.iter().copied().eq(active.clone()) {
         runtime.cameras.clear();
         runtime.cameras.extend(active);
@@ -43,25 +41,6 @@ pub(super) fn track_cameras(
             "Voxel GI: no active camera has `VoxelGiCamera`, so nothing is lit; \
              add it to the cameras that show your world"
         );
-    }
-    if let Some(mut demand) = demand {
-        let views = cameras
-            .iter()
-            .filter(|(camera, _, _)| camera.is_active)
-            .map(|(_, transform, projection)| {
-                let (tan_half_fov, aspect) = match projection {
-                    Some(Projection::Perspective(p)) => ((p.fov * 0.5).tan(), p.aspect_ratio),
-                    _ => (1.0, 1.0),
-                };
-                super::demand::CameraView {
-                    position: transform.translation(),
-                    forward: transform.forward().as_vec3(),
-                    tan_half_fov,
-                    aspect,
-                }
-            })
-            .collect();
-        super::demand::update(&mut demand, &mut runtime, &settings, views);
     }
 }
 
@@ -270,7 +249,6 @@ pub(super) fn ingest_input(
             }
             PageEvent::Unloaded => {
                 runtime.loaded_pages.remove(&page);
-                Arc::make_mut(&mut runtime.knowledge).remove(page);
                 runtime.interest.stale = true;
                 runtime.dirty_pages.remove(&page);
                 runtime.full_resample_pages.remove(&page);
@@ -278,9 +256,8 @@ pub(super) fn ingest_input(
             }
         }
     }
-    for (min, max, empty) in std::mem::take(&mut explicit_dirty.emptiness) {
-        Arc::make_mut(&mut runtime.knowledge).set_empty(min, max, empty);
-    }
+    // Emptiness is not applied yet (demand from rays, next commit).
+    explicit_dirty.emptiness.clear();
     if explicit_dirty.all_loaded {
         runtime.page_edits.0.clear();
         let pages: Vec<_> = runtime.loaded_pages.iter().copied().collect();
@@ -408,7 +385,6 @@ pub(super) fn start_scene_task(
         let _span = info_span!("gi_scene_build").entered();
         let started = Instant::now();
         let mut changed_pages = Vec::with_capacity(dirty_pages.len());
-        let mut faces = Vec::with_capacity(dirty_pages.len());
         let mut deferred = Vec::new();
         let mut dense_left = MAX_DENSE_PAGES;
         let mut pending = dirty_pages.into_iter();
@@ -453,7 +429,6 @@ pub(super) fn start_scene_task(
                     PageVoxels::Dense(materials)
                 }
             };
-            faces.push((page, super::world::PageFaces::of(&voxels)));
             changed_pages.push((page, voxels, stride));
         }
         changed_pages.sort_unstable_by_key(|(p, _, _)| (p.z, p.y, p.x));
@@ -511,7 +486,6 @@ pub(super) fn start_scene_task(
             pages: pages.into(),
             receivers_changed,
             exact_edits,
-            faces,
             deferred,
             build_time: started.elapsed(),
         }

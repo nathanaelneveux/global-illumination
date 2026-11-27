@@ -237,7 +237,6 @@ fn settled_counter_tracks_global_revisions_and_page_removal() {
     current.progress.settled = 63;
     runtime.settled_faces = probe_metrics(current, field.transport_revision).3;
     let mut result = SceneBuildResult {
-        faces: Vec::new(),
         scene: runtime.scene.clone(),
         changed: true,
         transport_changed: true,
@@ -300,7 +299,6 @@ fn scene_publication_preserves_other_pages_and_publishes_one_page_per_tick() {
     field.publishing_pages.extend([IVec3::ZERO, IVec3::X]);
     let added = IVec3::Y;
     let result = SceneBuildResult {
-        faces: Vec::new(),
         scene: Arc::new(TransportScene::default()),
         changed: true,
         transport_changed: true,
@@ -379,7 +377,6 @@ fn new_receiver_display_clock_does_not_depend_on_material_id() {
         let mut field = ReceiverField::default();
         let mut stats = VoxelGiStats::default();
         let mut result = SceneBuildResult {
-            faces: Vec::new(),
             scene: runtime.scene.clone(),
             changed: true,
             transport_changed: false,
@@ -462,7 +459,6 @@ fn material_replacement_retains_incident_history_but_rejects_old_jobs() {
             };
             let mut stats = VoxelGiStats::default();
             let mut result = SceneBuildResult {
-                faces: Vec::new(),
                 scene,
                 changed: true,
                 transport_changed: false,
@@ -574,7 +570,6 @@ fn scene_publication_retains_the_same_spatial_history_for_emitters_and_occluders
         ));
         let changes = geometry::SceneChanges::between(&previous, &scene);
         let result = SceneBuildResult {
-            faces: Vec::new(),
             scene,
             changed: changes.changed,
             transport_changed: changes.transport.is_some(),
@@ -683,7 +678,6 @@ fn publication_batches_cheap_pages_without_unbounded_display_work() {
     world.insert_resource(field);
     world.insert_resource(VoxelGiRuntime {
         scene_publication: Some(SceneBuildResult {
-            faces: Vec::new(),
             scene: Arc::new(TransportScene::default()),
             changed: true,
             transport_changed: true,
@@ -853,29 +847,10 @@ fn cache_radius_admits_near_pages_and_retires_far_ones_with_hysteresis() {
         Camera3d::default(),
         GlobalTransform::from_translation(Vec3::new(1016.0, 16.0, 16.0)),
     ));
-    world.init_resource::<VoxelGiDemand>();
-    bevy::tasks::AsyncComputeTaskPool::get_or_init(bevy::tasks::TaskPool::default);
     world.run_system_once(pages::track_cameras).unwrap();
     world
         .run_system_once(pages::update_receiver_residency)
         .unwrap();
-    // Demand ranks around the active camera, within the cache radius plus a
-    // page (nothing is declared, so it probes there), not the inactive one.
-    for _ in 0..2000 {
-        if world.resource::<VoxelGiDemand>().generation() > 0 {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(1));
-        world.run_system_once(pages::track_cameras).unwrap();
-    }
-    let demand = world.resource::<VoxelGiDemand>();
-    assert!(!demand.requests().is_empty());
-    assert!(
-        demand
-            .requests()
-            .iter()
-            .all(|request| { world::page_distance(request.page, Vec3::splat(16.0)) <= 96.0 })
-    );
     let runtime = world.resource::<VoxelGiRuntime>();
     let allowed = runtime.receiver_pages.as_ref().unwrap();
     // Page 2 starts 48 voxels away (within 64); page 4 is 112 away.

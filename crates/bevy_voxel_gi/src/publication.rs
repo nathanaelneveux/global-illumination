@@ -71,20 +71,6 @@ pub(super) fn apply_scene_task(
         && let Some(mut result) = block_on(poll_once(task))
     {
         runtime.scene_task = None;
-        // Pages unloaded meanwhile stay unknown.
-        let faces = std::mem::take(&mut result.faces);
-        if faces
-            .iter()
-            .any(|(page, _)| runtime.loaded_pages.contains(page))
-        {
-            let runtime = &mut *runtime;
-            let knowledge = std::sync::Arc::make_mut(&mut runtime.knowledge);
-            for (page, faces) in faces {
-                if runtime.loaded_pages.contains(&page) {
-                    knowledge.set_faces(page, faces);
-                }
-            }
-        }
         for (page, resample) in std::mem::take(&mut result.deferred) {
             // Pages unloaded meanwhile stay out.
             if runtime.loaded_pages.contains(&page) {
@@ -543,7 +529,6 @@ mod donor_tests {
 
     fn empty_result() -> SceneBuildResult {
         SceneBuildResult {
-            faces: Vec::new(),
             scene: std::sync::Arc::new(super::super::world::TransportScene::default()),
             changed: true,
             transport_changed: false,

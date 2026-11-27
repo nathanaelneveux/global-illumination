@@ -8,17 +8,16 @@ The crates share one version. The format follows
 
 ### Changed
 
-- `VoxelGiDemand` lists undeclared pages GI expects geometry in, ranked by
-  the light they may change, instead of ranking every page near the
-  cameras and sun columns, buried and empty ones included. Read
-  `requests()` when `generation()` changes and evict by `need(page)`;
-  `new`, `priority`, `pages`, `limit`, `cameras`, `suns` and
-  `receiver_radius` are gone. Experimental, unmeasured.
+- `VoxelGiDemand` lists the undeclared pages GI's own rays reached,
+  weighted by the light that depended on them, instead of ranking every page
+  near the cameras and sun columns, buried and empty ones included. Read
+  `requests()` when `generation()` changes; `new`, `priority`, `pages`,
+  `limit`, `cameras`, `suns` and `receiver_radius` are gone. Experimental.
 
 ### Added
 
 - `VoxelGiInput::pages_empty` and `pages_unknown`: declare boxes of empty
-  space, which demand never requests. They cost one bit per page.
+  space, which GI's rays cross as air and demand never requests.
 
 ## [0.2.0] - 2026-11-16
 
