@@ -78,7 +78,6 @@ impl WaveHarness {
             state,
             index,
             &gpu.demand_tally,
-            &gpu.empty_table,
         ];
         let entries: Vec<_> = buffers
             .iter()

@@ -11,10 +11,8 @@ use bevy::prelude::*;
 use super::color::FiniteColor;
 use super::naadf::{Aadf, build_aadf, linear_index, try_grow, volume_len};
 mod delta;
-mod empty;
 mod regions;
 pub(crate) use delta::SceneStamp;
-pub(crate) use empty::EmptySpace;
 pub use regions::RegionMap;
 
 /// Transport-only sentinel outside the complete `u8` material index range.

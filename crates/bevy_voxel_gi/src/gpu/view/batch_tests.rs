@@ -108,7 +108,6 @@ fn native_view_batches_preserve_raw_prefixes_and_pending_tails() {
             &scene.buffers[6],
             &scene.buffers[7],
             &scene.buffers[8],
-            &scene.buffers[9],
         ];
         let groups: Vec<_> = kernel
             .bindings

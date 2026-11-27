@@ -40,8 +40,6 @@ pub(crate) struct TraceWork {
     pub focus: IVec3,
     /// Never zero (28 bits): GPU picks avoid faces of recent CPU jobs.
     pub batch_id: u32,
-    /// Space the host declared empty, uploaded when it changed.
-    pub empty: std::sync::Arc<super::world::EmptySpace>,
     pub transport_revision: u64,
     pub source_revision: u64,
     pub stable_error: f32,

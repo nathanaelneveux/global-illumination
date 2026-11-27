@@ -20,9 +20,6 @@ struct Params { counts: vec4<u32>, minimum: vec4<i32>, maximum: vec4<i32> }
 @group(0) @binding(2) var<storage, read> regions: array<vec4<u32>>;
 @group(0) @binding(3) var<storage, read> cells: array<u32>;
 @group(0) @binding(4) var<storage, read_write> output: array<u32>;
-// Display rays cross gaps as air (`visible_geometry`); declared emptiness
-// matters only to strict rays, which this includer does not trace.
-fn empty_extent(region: vec3<i32>) -> f32 { return 0.0; }
 // #include voxel_traversal.wgsl
 @compute @workgroup_size(1)
 fn check() { output[0] = trace_domain(vec3(8.5, 5.01, 8.5), vec3(0.0, 1.0, 0.0), 768.0, true).status; }

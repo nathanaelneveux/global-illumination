@@ -501,7 +501,6 @@ impl Rig {
                                 (0, 6) => current.receivers.buffer.as_entire_binding(),
                                 (0, 7) => current.paths.buffer.as_entire_binding(),
                                 (0, 11) => scene.buffers[8].as_entire_binding(),
-                                (0, 12) => scene.buffers[9].as_entire_binding(),
                                 (1, 0) => current.tails.buffer.as_entire_binding(),
                                 (2, 0) => camera.control.buffer.as_entire_binding(),
                                 (2, 1) => previous.receivers.buffer.as_entire_binding(),

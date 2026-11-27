@@ -45,8 +45,8 @@ pub(crate) struct ViewChange {
 pub(crate) struct SceneBindings {
     pub(super) params: GpuParams,
     /// Directory, regions, cells, materials, lights, emitters, cache, index,
-    /// demand evidence, declared-empty pages.
-    pub(super) buffers: [Buffer; 10],
+    /// demand evidence.
+    pub(super) buffers: [Buffer; 9],
     pub(super) cache: Option<CacheBinding>,
 }
 
@@ -94,10 +94,10 @@ impl GpuTracer {
                     self.packed.directory.len() as u32 - 1,
                     (sources.directional.len() + sources.points.len()) as u32,
                 ),
-                minimum: self.traversal_bounds(scene).0.extend(0),
-                maximum: self
-                    .traversal_bounds(scene)
-                    .1
+                minimum: scene.top_level.minimum.extend(0),
+                maximum: scene
+                    .top_level
+                    .maximum
                     .extend(sources.directional.len() as i32),
                 environment: spectrum_vec(sources.environment),
                 extra: Vec4::new(
@@ -134,7 +134,6 @@ impl GpuTracer {
                 cache,
                 index,
                 &self.demand_tally,
-                &self.empty_table,
             ]
             .map(|buffer| buffer.buffer.clone()),
         })

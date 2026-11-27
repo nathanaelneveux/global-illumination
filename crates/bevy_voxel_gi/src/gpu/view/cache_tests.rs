@@ -191,7 +191,6 @@ impl Fixture {
                                     (0, 9) => &scene.buffers[6],
                                     (0, 10) => &scene.buffers[7],
                                     (0, 11) => &scene.buffers[8],
-                                    (0, 12) => &scene.buffers[9],
                                     (1, 0) => &history.tails.buffer,
                                     (1, 1) => &self.camera.wave.buffer,
                                     (2, 0) => &self.camera.control.buffer,

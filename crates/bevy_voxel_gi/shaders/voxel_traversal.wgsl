@@ -2,10 +2,7 @@
 // the terrain material (voxel_transport.wgsl), included textually so near and
 // far lighting traverse the same geometry with the same code. Each includer
 // declares `params` (with `counts.z` the directory mask and `minimum`/`maximum`
-// the region bounds), `directory`, `regions` and `cells`, and
-// `fn empty_extent(region: vec3<i32>) -> f32`: for a region missing from
-// the directory, 0 unless the host declared its space empty, else the size
-// of the aligned box around it that a ray crosses as air in one step.
+// the region bounds), `directory`, `regions` and `cells`.
 
 struct RayResult {
     voxel: vec3<i32>,
@@ -183,19 +180,6 @@ fn trace_domain_limited(origin: vec3<f32>, direction: vec3<f32>, max_distance: f
             return result;
         }
         if any(last_region != region) {
-            // Declared-empty pages hold no loaded geometry (ingestion keeps
-            // them apart), so the table answers before the directory: a page
-            // or a whole cell crossed as air in one step, without a lookup
-            // that would miss.
-            let extent = empty_extent(region);
-            if extent > 0.0 {
-                let box = vec3<i32>(floor(position / extent));
-                let advance = advance_box(position, direction, box, vec3(0), vec3(0), extent);
-                distance += advance.w;
-                position += direction * advance.w;
-                normal = advance.xyz;
-                continue;
-            }
             let index = lookup_region(region);
             if index == 0xffffffffu {
                 if visible_geometry {
