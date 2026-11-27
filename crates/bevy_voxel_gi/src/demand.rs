@@ -23,8 +23,11 @@ pub(crate) const TALLY_BYTES: usize = 16 + TALLY_SLOTS * 32;
 const SCALE: f32 = 64.0;
 /// One path in this many is counted (`voxel_path.wgsl`, `advance_path`).
 const PATH_SAMPLING: f32 = 64.0;
-/// The share of traced light a page needs to be requested.
-const FLOOR: f32 = 2e-4;
+/// The share of traced light a page needs to be requested: about 150
+/// sampled paths a second behind it. A leak spread over many pages (light
+/// through a cavern's rock) hides below a higher floor (2e-4 left the
+/// cavern at 0.026 FLIP against its reference, 2e-5 at 0.015).
+const FLOOR: f32 = 2e-5;
 
 /// Diagnostics (experimental): `VOXEL_GI_DEMAND_FLOOR` overrides the floor,
 /// and `VOXEL_GI_DEMAND_TRACE=<file>` appends how the tally's weight spreads
@@ -318,8 +321,8 @@ mod tests {
             pages: vec![
                 // 1% of paths, heading mostly +x
                 (key(IVec3::X), 40 * sample, 0, IVec3::new(300, 0, 100)),
-                // under the floor (0.01%)
-                (key(IVec3::Y), sample / 2, 0, IVec3::ZERO),
+                // under the floor (a 64th of one sample in 4,096)
+                (key(IVec3::Y), 1, 0, IVec3::ZERO),
                 // 10% of sun corners, heading up
                 (key(IVec3::Z), 0, 10 * sample, IVec3::new(0, 640, 0)),
                 // declared since
