@@ -294,6 +294,10 @@ struct VoxelGiRuntime {
     materials: Arc<VoxelGiMaterials>,
     transport: TransportSettings,
     loaded_pages: HashSet<IVec3>,
+    /// Pages the host declared empty (`VoxelGiInput::pages_empty`) and does
+    /// not hold as loaded: built as air without sampling, so rays cross them
+    /// as known empty space rather than unknown.
+    empty_pages: HashSet<IVec3>,
     /// The active `VoxelGiCamera`s' positions this frame (`pages::track_cameras`).
     /// Residency, demand, scene builds and dispatch all rank by these.
     cameras: Vec<Vec3>,
@@ -365,6 +369,7 @@ impl Default for VoxelGiRuntime {
             materials: Arc::new(VoxelGiMaterials::default()),
             transport: TransportSettings::default(),
             loaded_pages: HashSet::new(),
+            empty_pages: HashSet::new(),
             cameras: Vec::new(),
             interest: default(),
             dirty_pages: HashSet::new(),

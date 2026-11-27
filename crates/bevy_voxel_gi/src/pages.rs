@@ -1,7 +1,7 @@
 //! Page bookkeeping between host input and scene builds: residency of
 //! world-cache receivers, exact edit overlays, and the worker scene build that
 //! samples changed pages from the host's `VoxelSource`.
-use super::input::{PageEvent, VoxelGiInput, VoxelGiSource};
+use super::input::{PageEvent, PageSample, VoxelGiInput, VoxelGiSource};
 use super::telemetry::GiWorkTimings;
 use super::world::{
     PAGE_EDGE, PAGE_SIZE, PageVoxels, TransportScene, affected_probe_pages, focus_distance_squared,
@@ -231,6 +231,7 @@ pub(super) fn ingest_input(
     for (page, event) in std::mem::take(&mut explicit_dirty.pages) {
         match event {
             PageEvent::Loaded | PageEvent::Changed => {
+                runtime.empty_pages.remove(&page);
                 runtime.loaded_pages.insert(page);
                 runtime.interest.load(page);
                 runtime.removed_pages.remove(&page);
@@ -249,6 +250,7 @@ pub(super) fn ingest_input(
             }
             PageEvent::Unloaded => {
                 runtime.loaded_pages.remove(&page);
+                runtime.empty_pages.remove(&page);
                 runtime.interest.stale = true;
                 runtime.dirty_pages.remove(&page);
                 runtime.full_resample_pages.remove(&page);
@@ -256,8 +258,28 @@ pub(super) fn ingest_input(
             }
         }
     }
-    // Emptiness is not applied yet (demand from rays, next commit).
-    explicit_dirty.emptiness.clear();
+    // Declared emptiness becomes air pages, built without sampling the
+    // source; withdrawing it makes them unknown again. Pages the host holds
+    // as loaded keep their contents.
+    for (min, max, empty) in std::mem::take(&mut explicit_dirty.emptiness) {
+        for z in min.z..=max.z {
+            for y in min.y..=max.y {
+                for x in min.x..=max.x {
+                    let page = IVec3::new(x, y, z);
+                    if empty {
+                        if !runtime.loaded_pages.contains(&page) && runtime.empty_pages.insert(page)
+                        {
+                            runtime.removed_pages.remove(&page);
+                            runtime.dirty_pages.insert(page);
+                        }
+                    } else if runtime.empty_pages.remove(&page) {
+                        runtime.dirty_pages.remove(&page);
+                        runtime.removed_pages.insert(page);
+                    }
+                }
+            }
+        }
+    }
     if explicit_dirty.all_loaded {
         runtime.page_edits.0.clear();
         let pages: Vec<_> = runtime.loaded_pages.iter().copied().collect();
@@ -349,6 +371,11 @@ pub(super) fn start_scene_task(
         let deferred = dirty_pages.split_off(MAX_SAMPLED_PAGES);
         runtime.dirty_pages.extend(deferred);
     }
+    let declared_empty: HashSet<IVec3> = dirty_pages
+        .iter()
+        .copied()
+        .filter(|page| runtime.empty_pages.contains(page))
+        .collect();
     let full_resample: HashSet<IVec3> = dirty_pages
         .iter()
         .copied()
@@ -397,7 +424,9 @@ pub(super) fn start_scene_task(
                 break;
             }
             let origin = page * PAGE_EDGE as i32;
-            let sample = if resample {
+            let sample = if declared_empty.contains(&page) {
+                PageSample::air()
+            } else if resample {
                 source.resample_page(page)
             } else {
                 source.sample_page(page)
@@ -1011,6 +1040,69 @@ mod tests {
             assert!(runtime.full_resample_pages.contains(&IVec3::ZERO));
             assert!(!runtime.page_edits.0.contains_key(&IVec3::ZERO));
         }
+    }
+
+    #[test]
+    fn declared_empty_pages_are_built_as_air_without_sampling() {
+        use super::super::input::VoxelSource;
+        use bevy::ecs::system::RunSystemOnce;
+        // Every page holds stone, so an air region can only come from the
+        // declaration; sampling a declared page would be a bug.
+        struct Stone;
+        impl VoxelSource for Stone {
+            fn sample_page(&self, page: IVec3) -> PageSample {
+                assert!(page.x >= 2, "sampled declared-empty page {page}");
+                PageSample::uniform(GiVoxel::solid(1))
+            }
+        }
+        let built = |app: &mut App| {
+            app.world_mut().run_system_once(start_scene_task).unwrap();
+            let task = app
+                .world_mut()
+                .resource_mut::<VoxelGiRuntime>()
+                .scene_task
+                .take()
+                .unwrap();
+            let result = bevy::tasks::block_on(task);
+            app.world_mut().resource_mut::<VoxelGiRuntime>().scene = Arc::clone(&result.scene);
+            result.scene
+        };
+        let mut app = app(true);
+        app.insert_resource(VoxelGiSource::new(Stone));
+        let mut input = app.world_mut().resource_mut::<VoxelGiInput>();
+        input.pages_empty(IVec3::ZERO, IVec3::new(1, 0, 0));
+        input.page_loaded(IVec3::new(2, 0, 0));
+        // A loaded page keeps its contents when a box covers it.
+        input.pages_empty(IVec3::new(2, 0, 0), IVec3::new(2, 0, 0));
+        app.update();
+        let scene = built(&mut app);
+        for x in 0..2 {
+            for region in 0..8 {
+                let key =
+                    IVec3::new(x, 0, 0) * 2 + IVec3::new(region & 1, region >> 1 & 1, region >> 2);
+                assert_eq!(scene.regions[&key].uniform_material(), Some(AIR), "{key}");
+            }
+        }
+        assert_ne!(
+            scene.regions[&IVec3::new(4, 0, 0)].uniform_material(),
+            Some(AIR)
+        );
+        // Withdrawn: unknown again, so its regions leave the scene.
+        app.world_mut()
+            .resource_mut::<VoxelGiInput>()
+            .pages_unknown(IVec3::ZERO, IVec3::ZERO);
+        app.update();
+        let scene = built(&mut app);
+        assert!(!scene.regions.contains_key(&IVec3::ZERO));
+        assert!(scene.regions.contains_key(&IVec3::new(2, 0, 0)));
+        // Loading a declared page replaces the air with its contents.
+        app.world_mut()
+            .resource_mut::<VoxelGiInput>()
+            .page_loaded(IVec3::new(1, 0, 0));
+        app.update();
+        let runtime = app.world().resource::<VoxelGiRuntime>();
+        assert!(!runtime.empty_pages.contains(&IVec3::new(1, 0, 0)));
+        assert!(runtime.loaded_pages.contains(&IVec3::new(1, 0, 0)));
     }
 
     #[test]
