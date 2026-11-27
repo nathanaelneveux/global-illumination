@@ -186,3 +186,38 @@ noise is a second window run (and the belief build's window).
   through declared air, the plain and face that light the visible ground
   matter more than the earlier belief scores (0.0007, against a reference
   without that bounce) showed.
+
+## Why rays fell short on the cavern (2026-11-27)
+
+Traced with `VOXEL_GI_DEMAND_TRACE` (GI `explore/demand-rays`, engine
+`1ec68a5`, single runs):
+- **The cavern's leftover error is a small, even brightening:** rays' mean
+  |ΔL| against the reference is 0.00052, belief's 0.00019, the reference's
+  repeat 0.00010. The pages behind it each carry less than the 2e-4 floor:
+  85 pages hold 0.8% of the traced light between a tenth of the floor and
+  the floor.
+- **Its top requests are sky,** chunk row 4 above the shafts (9.6% of the
+  light), outside the engine's rows. They are never loaded and need not be:
+  rays out through a shaft do see sky.
+- **The narrow torus's error is not demand's.** Almost nothing reaches
+  undeclared space there (0.02%), and no demand, rays and belief all
+  differ from the reference in the same few tiles at the tunnel's end.
+
+Lowering the floor tenfold, to 2e-5 (a page still needs about 150 sampled
+paths behind it):
+
+| Scene | Loads, FLIP at 2e-4 | Loads, FLIP at 2e-5 | Reference noise |
+|---|---|---|---|
+| cliff | 2,195, 0.0067 | 3,105, 0.0020 | 0.0002–0.0007 |
+| cavern | 48, 0.026 | 90, 0.015 | 0.007–0.011 |
+| canyon | 56, 0.0066 | 243, 0.0033 | 0.0045–0.0055 |
+| caves | 0, 0.0096 | 0, 0.0093 | 0.0095 |
+| narrow torus | 0, 0.0057 | 11, 0.0050 | 0.0024 |
+| `terrain-gi` | 178, 0.0070 | 1,067, 0.0067 | 0.0064 |
+
+The lower floor reaches every scene's reference noise or near it, but
+`terrain-gi` loads six times as much for nothing visible, and the cliff
+more empty sky. Most of the added loads are empty space found a page at a
+time. Loading more also expands the declared bounds, so more rays meet
+undeclared space with geometry beyond it and are dropped:
+`terrain-gi`'s known-sample coverage falls from 1.00 to 0.82.
