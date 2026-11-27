@@ -1,11 +1,13 @@
 //! Persistent sparse GPU geometry. Uniform/empty regions have no dense payload;
 //! ordinary edits replace only changed 16³ regions. No camera-relative volume.
 //!
-//! The directory has two levels: a page (32³) whose eight regions are all
-//! the same uniform value (air or one material, one stride) is one page
-//! entry; every other page keeps its regions' entries. Traversal looks up
-//! the page first (`lookup_cell` in voxel_traversal.wgsl). A coarser level
-//! can be added the same way if measurement shows it is worth it.
+//! Two levels: the directory is keyed by page (32³). A uniform page (air or
+//! one material) has one header (types 5 and 6). A mixed page's entry is
+//! tagged `MIXED` and points at its eight regions' headers (types 1-3),
+//! consecutive in `PAGE_REGIONS` order, so a region is the entry plus its
+//! slot: one hash lookup per page and no indirection within it
+//! (`lookup_cell` in voxel_traversal.wgsl). A coarser level can be added the
+//! same way if measurement shows it is worth it.
 use bevy::platform::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
@@ -32,6 +34,8 @@ pub(crate) struct PackedScene {
     free_headers: Vec<usize>,
     free_tables: Vec<usize>,
     free_boxes: Vec<usize>,
+    /// Freed blocks of eight consecutive headers (mixed pages).
+    free_blocks: Vec<usize>,
     free_bricks: Vec<usize>,
     brick_lookup: HashMap<[u32; BRICK_WORDS], usize>,
     bricks: Vec<Option<SharedBrick>>,
@@ -54,6 +58,25 @@ struct PageAllocation {
     stride_log2: u8,
     /// An air page's skip boxes in `cells` (`BOX_WORDS`).
     boxes: Option<usize>,
+    /// Mixed: `header` is the first of its regions' eight headers.
+    mixed: bool,
+}
+
+/// Directory word w of a mixed page carries this bit (`MIXED` in
+/// voxel_traversal.wgsl); header indices stay below it.
+const MIXED_TAG: i32 = 1 << 30;
+
+/// A region's slot in its page: its offset in `PAGE_REGIONS` order.
+fn page_slot(region: IVec3) -> usize {
+    let local = region.rem_euclid(IVec3::splat(2));
+    (local.x + 2 * local.y + 4 * local.z) as usize
+}
+
+impl PageAllocation {
+    /// Its directory word: the header index, tagged when mixed.
+    fn directory_word(&self) -> usize {
+        self.header | if self.mixed { MIXED_TAG as usize } else { 0 }
+    }
 }
 
 struct SharedBrick {
@@ -82,12 +105,6 @@ impl SceneDelta {
 }
 
 const EMPTY_SLOT: IVec4 = IVec4::new(0, 0, 0, -1);
-/// Directory word w of a page entry carries this bit; header indices stay
-/// below it (`PAGE_TAG` in voxel_traversal.wgsl).
-const PAGE_TAG: i32 = 1 << 30;
-/// Mixed into a page key's hash, so pages and regions with equal
-/// coordinates probe from different slots (`PAGE_SALT` in the shader).
-const PAGE_SALT: u32 = 0x5bd1_e995;
 const PAGE_REGIONS: [IVec3; 8] = [
     IVec3::new(0, 0, 0),
     IVec3::new(1, 0, 0),
@@ -159,44 +176,66 @@ impl PackedScene {
                 scene
                     .regions
                     .keys()
+                    .copied()
                     .chain(
-                        self.regions
+                        self.pages
                             .keys()
+                            .flat_map(|page| PAGE_REGIONS.map(|offset| *page * 2 + offset))
+                            .chain(self.regions.keys().copied())
                             .filter(|key| !scene.regions.contains_key(key)),
                     )
-                    .copied()
                     .collect()
             });
         // Only the delta needs stable allocation ordering. Lagging consumers
         // without complete lineage take the same full discovery fallback.
         changed.sort_unstable_by_key(|p| (p.z, p.y, p.x));
         changed.dedup();
-        let removed: Vec<_> = changed
-            .iter()
-            .filter(|key| !scene.regions.contains_key(key))
-            .copied()
-            .collect();
         let mut delta = SceneDelta::default();
         // The directory is maintained in place: a full rebuild (and upload)
         // only for the first build or a capacity change. Streaming used to
         // rebuild and re-upload the whole table on every region change.
         let mut rebuild = self.directory.is_empty();
         let mut inserted = Vec::new();
-        let mut inserted_pages = Vec::new();
-        // Pages first: a uniform page collapses to one entry (its regions'
-        // entries go); a page no longer uniform expands back to regions.
+        let mut dirty = Vec::new();
+        // Regions gone from the scene free their storage.
+        for key in changed
+            .iter()
+            .filter(|key| !scene.regions.contains_key(key))
+        {
+            self.free_region(*key);
+        }
         let mut touched: Vec<IVec3> = changed
             .iter()
             .map(|key| key.div_euclid(IVec3::splat(2)))
             .collect();
-        touched.dedup();
         touched.sort_unstable_by_key(|p| (p.z, p.y, p.x));
         touched.dedup();
-        let mut collapsed = Vec::new();
-        let mut expanded = Vec::new();
-        let mut dirty = Vec::new();
+        let changed: bevy::platform::collections::HashSet<IVec3> = changed.into_iter().collect();
+        // Uniform pages pack whole; mixed pages pack their regions, then
+        // their tables (below).
+        let mut work = Vec::new();
         for page in touched {
-            if let Some((material, stride_log2)) = uniform_page(scene, page) {
+            let regions = PAGE_REGIONS.map(|offset| page * 2 + offset);
+            let was_mixed = self.pages.get(&page).map(|a| a.mixed);
+            let uniform = uniform_page(scene, page);
+            let present = regions.iter().any(|key| scene.regions.contains_key(key));
+            // A page leaving, or changing kind, leaves the directory (and is
+            // inserted again below with its new entry).
+            if (!present || was_mixed.is_some_and(|mixed| mixed != uniform.is_none()))
+                && let Some(allocation) = self.pages.remove(&page)
+            {
+                if !rebuild {
+                    self.directory_remove(page, &mut delta.directory);
+                }
+                for key in regions {
+                    self.free_region(key);
+                }
+                self.free_page(allocation);
+            }
+            if !present {
+                continue;
+            }
+            if let Some((material, stride_log2)) = uniform {
                 if self.pack_page(
                     scene,
                     page,
@@ -205,57 +244,35 @@ impl PackedScene {
                     &mut delta.headers,
                     &mut dirty,
                 ) {
-                    inserted_pages.push(page);
+                    inserted.push(page);
                 }
-                collapsed.extend(PAGE_REGIONS.map(|offset| page * 2 + offset));
-            } else if let Some(allocation) = self.pages.remove(&page) {
-                if !rebuild {
-                    self.directory_remove(page, true, &mut delta.directory);
+            } else {
+                let fresh = !self.pages.contains_key(&page);
+                if fresh {
+                    // Eight consecutive region headers, zeroed until packed.
+                    let block = self.free_blocks.pop().unwrap_or_else(|| {
+                        self.headers.resize(self.headers.len() + 8, UVec4::ZERO);
+                        self.headers.len() - 8
+                    });
+                    self.headers[block..block + 8].fill(UVec4::ZERO);
+                    delta.headers.push(block..block + 8);
+                    self.pages.insert(
+                        page,
+                        PageAllocation {
+                            header: block,
+                            material: AIR,
+                            stride_log2: 0,
+                            boxes: None,
+                            mixed: true,
+                        },
+                    );
+                    inserted.push(page);
                 }
-                self.free_headers.push(allocation.header);
-                if let Some(offset) = allocation.boxes {
-                    self.free_boxes.push(offset);
-                }
-                expanded.extend(
-                    PAGE_REGIONS
-                        .map(|offset| page * 2 + offset)
-                        .into_iter()
-                        .filter(|key| scene.regions.contains_key(key)),
-                );
+                work.extend(regions.into_iter().filter(|key| {
+                    scene.regions.contains_key(key) && (fresh || changed.contains(key))
+                }));
             }
         }
-        // Regions gone from the scene or now inside a collapsed page.
-        let removed: Vec<_> = removed
-            .into_iter()
-            .chain(
-                collapsed
-                    .iter()
-                    .copied()
-                    .filter(|key| self.regions.contains_key(key)),
-            )
-            .collect();
-        for key in removed {
-            if !rebuild && self.regions.contains_key(&key) {
-                self.directory_remove(key, false, &mut delta.directory);
-            }
-            let Some(allocation) = self.regions.remove(&key) else {
-                continue;
-            };
-            self.free_headers.push(allocation.header);
-            self.release_bricks(&allocation.bricks);
-            if let Some(offset) = allocation.payload {
-                self.free_tables.push(offset);
-            }
-        }
-        let collapsed: bevy::platform::collections::HashSet<IVec3> =
-            collapsed.into_iter().collect();
-        let mut work: Vec<IVec3> = changed
-            .into_iter()
-            .chain(expanded)
-            .filter(|key| !collapsed.contains(key))
-            .collect();
-        work.sort_unstable_by_key(|p| (p.z, p.y, p.x));
-        work.dedup();
         for key in work {
             let Some(source) = scene.regions.get(&key) else {
                 continue;
@@ -283,14 +300,10 @@ impl PackedScene {
                 continue;
             }
             let existing = self.regions.remove(&key);
-            if existing.is_none() {
-                inserted.push(key);
-            }
             let mut allocation = existing.unwrap_or_else(|| {
-                let header = self.free_headers.pop().unwrap_or_else(|| {
-                    self.headers.push(UVec4::ZERO);
-                    self.headers.len() - 1
-                });
+                // Its page's block holds its header.
+                let page = key.div_euclid(IVec3::splat(2));
+                let header = self.pages[&page].header + page_slot(key);
                 RegionAllocation {
                     source: Arc::clone(source),
                     header,
@@ -423,10 +436,11 @@ impl PackedScene {
                 }
             };
             for page in pages {
-                let (material, stride_log2) = {
-                    let allocation = &self.pages[&page];
-                    (allocation.material, allocation.stride_log2)
-                };
+                let allocation = &self.pages[&page];
+                if allocation.mixed {
+                    continue;
+                }
+                let (material, stride_log2) = (allocation.material, allocation.stride_log2);
                 self.pack_page(
                     scene,
                     page,
@@ -437,22 +451,16 @@ impl PackedScene {
                 );
             }
         }
-        let capacity = ((self.regions.len() + self.pages.len()) * 2)
-            .next_power_of_two()
-            .max(1);
-        rebuild |= capacity > self.directory.len() || capacity * 8 < self.directory.len();
+        let capacity = (self.pages.len() * 2).next_power_of_two().max(1);
+        // Grow when full, shrink when far too large, and give an empty
+        // world the one-slot directory it starts with.
+        rebuild |= capacity > self.directory.len()
+            || capacity * 8 < self.directory.len()
+            || (self.pages.is_empty() && self.directory.len() > 1);
         if !rebuild {
-            let entries = inserted
-                .into_iter()
-                .map(|key| (key, false, self.regions[&key].header))
-                .chain(
-                    inserted_pages
-                        .into_iter()
-                        .map(|page| (page, true, self.pages[&page].header)),
-                )
-                .collect::<Vec<_>>();
-            for (key, page, header) in entries {
-                if !self.directory_insert(key, page, header, &mut delta.directory) {
+            for page in inserted {
+                let word = self.pages[&page].directory_word();
+                if !self.directory_insert(page, word, &mut delta.directory) {
                     rebuild = true;
                     break;
                 }
@@ -491,6 +499,7 @@ impl PackedScene {
             material,
             stride_log2,
             boxes: None,
+            mixed: false,
         });
         allocation.material = material;
         allocation.stride_log2 = stride_log2;
@@ -508,12 +517,12 @@ impl PackedScene {
                 self.cells[offset..offset + BOX_WORDS].copy_from_slice(&words);
                 dirty.push(offset..offset + BOX_WORDS);
             }
-            UVec4::new(1, offset as u32, 0, stride)
+            UVec4::new(5, offset as u32, 0, stride)
         } else {
             if let Some(offset) = allocation.boxes.take() {
                 self.free_boxes.push(offset);
             }
-            UVec4::new(2, u32::from(material), 0, stride)
+            UVec4::new(6, u32::from(material), 0, stride)
         };
         if new || self.headers[allocation.header] != header {
             self.headers[allocation.header] = header;
@@ -521,6 +530,27 @@ impl PackedScene {
         }
         self.pages.insert(page, allocation);
         new
+    }
+
+    fn free_page(&mut self, allocation: PageAllocation) {
+        if allocation.mixed {
+            self.free_blocks.push(allocation.header);
+        } else {
+            self.free_headers.push(allocation.header);
+        }
+        if let Some(offset) = allocation.boxes {
+            self.free_boxes.push(offset);
+        }
+    }
+
+    /// A region's payload; its header belongs to its page's block.
+    fn free_region(&mut self, key: IVec3) {
+        if let Some(allocation) = self.regions.remove(&key) {
+            self.release_bricks(&allocation.bricks);
+            if let Some(offset) = allocation.payload {
+                self.free_tables.push(offset);
+            }
+        }
     }
 
     fn intern_brick(&mut self, data: [u32; BRICK_WORDS], dirty: &mut Vec<Range<usize>>) -> usize {
@@ -567,12 +597,11 @@ impl PackedScene {
     fn directory_insert(
         &mut self,
         key: IVec3,
-        page: bool,
         header: usize,
         dirty: &mut Vec<Range<usize>>,
     ) -> bool {
         let mask = self.directory.len() - 1;
-        let mut slot = hash_entry(key, page) as usize & mask;
+        let mut slot = hash_region(key) as usize & mask;
         let mut distance = 0;
         while self.directory[slot].w != -1 {
             slot = (slot + 1) & mask;
@@ -581,19 +610,17 @@ impl PackedScene {
                 return false;
             }
         }
-        self.directory[slot] = entry(key, page, header);
+        self.directory[slot] = key.extend(header as i32);
         dirty.push(slot..slot + 1);
         true
     }
 
     /// Backward-shift deletion: no tombstones, so lookups still stop at the
     /// first empty slot, and no probe chain gets longer.
-    fn directory_remove(&mut self, key: IVec3, page: bool, dirty: &mut Vec<Range<usize>>) {
+    fn directory_remove(&mut self, key: IVec3, dirty: &mut Vec<Range<usize>>) {
         let mask = self.directory.len() - 1;
-        let mut slot = hash_entry(key, page) as usize & mask;
-        let found =
-            |entry: IVec4| entry.w != -1 && entry.xyz() == key && (entry.w & PAGE_TAG != 0) == page;
-        while !found(self.directory[slot]) {
+        let mut slot = hash_region(key) as usize & mask;
+        while self.directory[slot].xyz() != key || self.directory[slot].w == -1 {
             if self.directory[slot].w == -1 {
                 return;
             }
@@ -609,7 +636,7 @@ impl PackedScene {
             if entry.w == -1 {
                 return;
             }
-            let home = hash_entry(entry.xyz(), entry.w & PAGE_TAG != 0) as usize & mask;
+            let home = hash_region(entry.xyz()) as usize & mask;
             // The entry may stay when its home lies cyclically in (hole, next].
             let stays = if hole <= next {
                 hole < home && home <= next
@@ -627,23 +654,13 @@ impl PackedScene {
     }
 
     pub(super) fn rebuild_directory(&mut self) {
-        let mut capacity = ((self.regions.len() + self.pages.len()) * 2)
-            .next_power_of_two()
-            .max(1);
+        let mut capacity = (self.pages.len() * 2).next_power_of_two().max(1);
         loop {
             self.directory = vec![EMPTY_SLOT; capacity];
             let mut fits = true;
-            let entries = self
-                .regions
-                .iter()
-                .map(|(&key, allocation)| (key, false, allocation.header))
-                .chain(
-                    self.pages
-                        .iter()
-                        .map(|(&page, allocation)| (page, true, allocation.header)),
-                );
-            for (key, page, header) in entries {
-                let mut slot = hash_entry(key, page) as usize & (capacity - 1);
+            for (&key, allocation) in &self.pages {
+                let header = allocation.directory_word();
+                let mut slot = hash_region(key) as usize & (capacity - 1);
                 let mut distance = 0;
                 while self.directory[slot].w != -1 {
                     slot = (slot + 1) & (capacity - 1);
@@ -653,7 +670,7 @@ impl PackedScene {
                     fits = false;
                     break;
                 }
-                self.directory[slot] = entry(key, page, header);
+                self.directory[slot] = key.extend(header as i32);
             }
             if fits {
                 break;
@@ -697,17 +714,6 @@ fn pack_extents(field: Aadf) -> u32 {
 
 pub(crate) fn hash_region(key: IVec3) -> u32 {
     pcg(pcg(pcg(key.x as u32) ^ key.y as u32) ^ key.z as u32)
-}
-
-/// A directory key's hash: a region's, or a page's salted.
-fn hash_entry(key: IVec3, page: bool) -> u32 {
-    let hash = hash_region(key);
-    if page { pcg(hash ^ PAGE_SALT) } else { hash }
-}
-
-fn entry(key: IVec3, page: bool, header: usize) -> IVec4 {
-    debug_assert!(header < PAGE_TAG as usize);
-    key.extend(header as i32 | if page { PAGE_TAG } else { 0 })
 }
 
 #[cfg(test)]
@@ -788,21 +794,7 @@ mod tests {
                 }
             }
             assert_eq!(gpu, packed.directory, "patched directory at step {step}");
-            let mask = gpu.len() - 1;
-            let lookup = |key: IVec3| {
-                let mut slot = hash_region(key) as usize & mask;
-                for _ in 0..MAX_PROBES {
-                    let entry = gpu[slot];
-                    if entry.w == -1 {
-                        return None;
-                    }
-                    if entry.xyz() == key {
-                        return Some(entry.w as usize);
-                    }
-                    slot = (slot + 1) & mask;
-                }
-                None
-            };
+            let lookup = |key: IVec3| resolve(&gpu, key);
             for (&key, allocation) in &packed.regions {
                 assert_eq!(
                     lookup(key),
@@ -819,9 +811,10 @@ mod tests {
                     }
                 }
             }
+            // One entry per page; regions resolve through their page.
             assert_eq!(
                 gpu.iter().filter(|entry| entry.w != -1).count(),
-                packed.regions.len()
+                packed.pages.len()
             );
         }
         assert!(
@@ -841,16 +834,36 @@ mod tests {
         entries
     }
 
+    /// The header a region resolves to, as the shader finds it: its page in
+    /// the directory, then its slot in a mixed page's block.
+    fn resolve(directory: &[IVec4], region: IVec3) -> Option<usize> {
+        let page = region.div_euclid(IVec3::splat(2));
+        let mask = directory.len() - 1;
+        let mut slot = hash_region(page) as usize & mask;
+        for _ in 0..MAX_PROBES {
+            let entry = directory[slot];
+            if entry.w == -1 {
+                return None;
+            }
+            if entry.xyz() == page {
+                if entry.w & MIXED_TAG != 0 {
+                    return Some((entry.w & !MIXED_TAG) as usize + page_slot(region));
+                }
+                return Some(entry.w as usize);
+            }
+            slot = (slot + 1) & mask;
+        }
+        None
+    }
+
     fn decoded_material(packed: &PackedScene, voxel: IVec3) -> u16 {
         let key = voxel.div_euclid(IVec3::splat(16));
-        let header = match packed.pages.get(&key.div_euclid(IVec3::splat(2))) {
-            Some(page) => packed.headers[page.header],
-            None => packed.headers[packed.regions[&key].header],
-        };
-        if header.x == 1 {
+        let index = resolve(&packed.directory, key).unwrap();
+        let header = packed.headers[index];
+        if header.x == 1 || header.x == 5 {
             return AIR;
         }
-        if header.x == 2 {
+        if header.x == 2 || header.x == 6 {
             return header.y as u16;
         }
         let local = voxel.rem_euclid(IVec3::splat(16)).as_uvec3();
@@ -930,7 +943,7 @@ mod tests {
         assert_eq!(
             packed.cells.len() * 4,
             1152,
-            "four region tables and one shared mixed brick replace 66,560 bytes"
+            "four region tables, one shared mixed brick replace 66,560 bytes"
         );
         assert_eq!(
             packed
@@ -1115,21 +1128,11 @@ mod tests {
                     gpu_headers[allocation.header].w,
                     pack_bytes(field.positive())
                 );
-                let mut slot = hash_region(key) as usize & (gpu_directory.len() - 1);
-                let mut found = false;
-                for _ in 0..32 {
-                    let entry = gpu_directory[slot];
-                    if entry.w == -1 {
-                        break;
-                    }
-                    if entry.xyz() == key {
-                        assert_eq!(entry.w as usize, allocation.header);
-                        found = true;
-                        break;
-                    }
-                    slot = (slot + 1) & (gpu_directory.len() - 1);
-                }
-                assert!(found, "missing live region at stage {stage}");
+                assert_eq!(
+                    resolve(&gpu_directory, key),
+                    Some(allocation.header),
+                    "missing live region at stage {stage}"
+                );
             }
         }
     }
@@ -1141,23 +1144,11 @@ mod tests {
         edited[linear_index(UVec3::splat(5), PAGE_SIZE)] = 7;
         let page = IVec3::new(-1, 2, 3);
         let mut packed = PackedScene::default();
-        let lookups = |packed: &PackedScene| {
-            let mask = packed.directory.len() - 1;
-            let find = |key: IVec3, page: bool| {
-                let mut slot = hash_entry(key, page) as usize & mask;
-                for _ in 0..MAX_PROBES {
-                    let entry = packed.directory[slot];
-                    if entry.w == -1 {
-                        return false;
-                    }
-                    if entry.xyz() == key && (entry.w & PAGE_TAG != 0) == page {
-                        return true;
-                    }
-                    slot = (slot + 1) & mask;
-                }
-                false
-            };
-            (find(page, true), find(page * 2, false))
+        // The header type the page's first region resolves to: an air page
+        // (5) or, once mixed, its own region's (1-3).
+        let kind = |packed: &PackedScene| {
+            let index = resolve(&packed.directory, page * 2).unwrap();
+            packed.headers[index].x
         };
         let scene = TransportScene::with_page_delta(
             &TransportScene::default(),
@@ -1165,22 +1156,19 @@ mod tests {
             &[],
         );
         packed.update(&scene);
-        assert_eq!(lookups(&packed), (true, false), "air is one page entry");
+        assert_eq!(kind(&packed), 5, "air is one page entry");
         assert_eq!(decoded_material(&packed, page * 32), AIR);
         let scene = TransportScene::with_page_delta(&scene, vec![(page, edited)], &[]);
         packed.update(&scene);
-        assert_eq!(
-            lookups(&packed),
-            (false, true),
-            "an edit expands it to regions"
-        );
+        assert_ne!(kind(&packed), 5, "an edit expands it to regions");
         assert_eq!(decoded_material(&packed, page * 32 + IVec3::splat(5)), 7);
         assert_eq!(packed.regions.len(), 8);
         let scene = TransportScene::with_page_delta(&scene, vec![(page, air)], &[]);
         packed.update(&scene);
-        assert_eq!(lookups(&packed), (true, false), "and collapses again");
+        assert_eq!(kind(&packed), 5, "and collapses again");
         assert!(packed.regions.is_empty());
-        let headers_in_use = packed.headers.len() - packed.free_headers.len();
+        let headers_in_use =
+            packed.headers.len() - packed.free_headers.len() - 8 * packed.free_blocks.len();
         assert_eq!(headers_in_use, 1);
     }
 
