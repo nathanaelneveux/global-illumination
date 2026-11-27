@@ -17,8 +17,8 @@ use super::world::PAGE_EDGE;
 
 /// Slots in the GPU tally (`DEMAND_SLOTS` in `voxel_path.wgsl`).
 pub(crate) const TALLY_SLOTS: usize = 4096;
-/// The tally's size: four header words, then four words per slot.
-pub(crate) const TALLY_BYTES: usize = 16 + TALLY_SLOTS * 16;
+/// The tally's size: four header words, then eight words per slot.
+pub(crate) const TALLY_BYTES: usize = 16 + TALLY_SLOTS * 32;
 /// Fixed-point scale of tallied weights (`DEMAND_SCALE`).
 const SCALE: f32 = 64.0;
 /// One path in this many is counted (`voxel_path.wgsl`, `advance_path`).
@@ -67,7 +67,8 @@ pub(crate) struct Evidence {
     pub overflow: u32,
     pub paths: u32,
     pub corners: u32,
-    pub pages: Vec<(u32, u32, u32)>,
+    /// Key, path weight, sun weight, weighted direction sum.
+    pub pages: Vec<(u32, u32, u32, IVec3)>,
 }
 
 /// The page a tally key names: its coordinates are stored modulo 2048
@@ -89,11 +90,20 @@ pub(crate) fn unwrap_key(key: u32, near: IVec3) -> IVec3 {
     )
 }
 
+/// A page's decayed evidence: path weight, sun weight (tally units) and the
+/// weighted sum of the rays' directions.
+#[derive(Clone, Copy, Default)]
+struct Tally {
+    path: f32,
+    sun: f32,
+    heading: Vec3,
+}
+
 /// The running estimate the requests come from.
 #[derive(Default)]
 pub(crate) struct Estimate {
     /// Per page: decayed path weight and sun weight (tally units).
-    pages: HashMap<IVec3, (f32, f32)>,
+    pages: HashMap<IVec3, Tally>,
     /// Decayed counted paths and sun corners.
     paths: f32,
     corners: f32,
@@ -106,16 +116,18 @@ pub(crate) struct Estimate {
 impl Estimate {
     fn add(&mut self, evidence: &Evidence, near: IVec3) {
         for value in self.pages.values_mut() {
-            value.0 *= DECAY;
-            value.1 *= DECAY;
+            value.path *= DECAY;
+            value.sun *= DECAY;
+            value.heading *= DECAY;
         }
         self.paths = self.paths * DECAY + evidence.paths as f32;
         self.corners = self.corners * DECAY + evidence.corners as f32;
         self.overflow = self.overflow * DECAY + evidence.overflow as f32;
-        for &(key, path, sun) in &evidence.pages {
+        for &(key, path, sun, heading) in &evidence.pages {
             let value = self.pages.entry(unwrap_key(key, near)).or_default();
-            value.0 += path as f32;
-            value.1 += sun as f32;
+            value.path += path as f32;
+            value.sun += sun as f32;
+            value.heading += heading.as_vec3();
         }
     }
 
@@ -128,22 +140,28 @@ impl Estimate {
         let corners = self.corners.max(1.0) * SCALE;
         let floor = floor();
         let mut spread = [(0usize, 0f32); 4];
-        self.pages.retain(|&page, &mut (path, sun)| {
-            let need = path / paths + sun / corners;
-            if !declared(page) {
-                for (band, limit) in [floor, floor * 0.1, floor * 0.01, 0.0].iter().enumerate() {
-                    if need >= *limit {
-                        spread[band].0 += 1;
-                        spread[band].1 += need;
-                        break;
+        self.pages
+            .retain(|&page, &mut Tally { path, sun, heading }| {
+                let need = path / paths + sun / corners;
+                if !declared(page) {
+                    for (band, limit) in [floor, floor * 0.1, floor * 0.01, 0.0].iter().enumerate()
+                    {
+                        if need >= *limit {
+                            spread[band].0 += 1;
+                            spread[band].1 += need;
+                            break;
+                        }
+                    }
+                    if need >= floor {
+                        requests.push(PageRequest {
+                            page,
+                            need,
+                            direction: heading.normalize_or_zero(),
+                        });
                     }
                 }
-                if need >= floor {
-                    requests.push(PageRequest { page, need });
-                }
-            }
-            need >= floor * 0.01
-        });
+                need >= floor * 0.01
+            });
         self.traces += 1;
         if self.traces.is_multiple_of(8) {
             trace(format_args!(
@@ -237,6 +255,10 @@ pub struct PageRequest {
     /// The share of GI's traced light that depends on it (0 to 1),
     /// comparable only with other requests' needs.
     pub need: f32,
+    /// The way GI's rays were heading when they reached it (unit length,
+    /// or zero). If the page turns out empty, the next requests will likely
+    /// lie further along it: a host can load ahead in this direction.
+    pub direction: Vec3,
 }
 
 impl VoxelGiDemand {
@@ -294,10 +316,14 @@ mod tests {
             paths: 64,
             corners: 100,
             pages: vec![
-                (key(IVec3::X), 40 * sample, 0),     // 1% of paths
-                (key(IVec3::Y), sample / 2, 0),      // under the floor (0.01%)
-                (key(IVec3::Z), 0, 10 * sample),     // 10% of sun corners
-                (key(IVec3::NEG_X), 80 * sample, 0), // declared since
+                // 1% of paths, heading mostly +x
+                (key(IVec3::X), 40 * sample, 0, IVec3::new(300, 0, 100)),
+                // under the floor (0.01%)
+                (key(IVec3::Y), sample / 2, 0, IVec3::ZERO),
+                // 10% of sun corners, heading up
+                (key(IVec3::Z), 0, 10 * sample, IVec3::new(0, 640, 0)),
+                // declared since
+                (key(IVec3::NEG_X), 80 * sample, 0, IVec3::ZERO),
             ],
             ..default()
         };
@@ -310,6 +336,9 @@ mod tests {
             (requests[1].need - 40.0 / 4096.0).abs() < 1e-4,
             "{requests:?}"
         );
+        assert_eq!(requests[0].direction, Vec3::Y);
+        let heading = Vec3::new(3.0, 0.0, 1.0).normalize();
+        assert!((requests[1].direction - heading).length() < 1e-5);
         // With no new evidence for a page, its share holds while the counts
         // decay with it; a page seen once among fresh paths fades.
         for _ in 0..40 {

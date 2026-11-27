@@ -79,9 +79,16 @@ fn decode(bytes: &[u8]) -> Evidence {
         paths: word(1),
         corners: word(2),
         pages: (0..TALLY_SLOTS)
-            .map(|slot| 4 + slot * 4)
+            .map(|slot| 4 + slot * 8)
             .filter(|&base| word(base) != 0)
-            .map(|base| (word(base), word(base + 1), word(base + 2)))
+            .map(|base| {
+                let heading = IVec3::new(
+                    word(base + 3) as i32,
+                    word(base + 4) as i32,
+                    word(base + 5) as i32,
+                );
+                (word(base), word(base + 1), word(base + 2), heading)
+            })
             .collect(),
     }
 }

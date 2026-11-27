@@ -1503,17 +1503,24 @@ pub(super) mod tests {
                 crate::demand::TALLY_BYTES as u64,
             );
             let mut pages = bevy::platform::collections::HashMap::new();
-            for slot in words[4..].chunks_exact(4).filter(|slot| slot[0] != 0) {
+            let mut heading = IVec3::ZERO;
+            for slot in words[4..].chunks_exact(8).filter(|slot| slot[0] != 0) {
                 let page = crate::demand::unwrap_key(slot[0], IVec3::ZERO);
                 *pages.entry(page).or_insert(0u32) += slot[1];
+                if page == IVec3::Y {
+                    heading += IVec3::new(slot[3] as i32, slot[4] as i32, slot[5] as i32);
+                }
             }
-            (words[1], pages)
+            (words[1], pages, heading)
         };
         // Rays also leave the declared bounds sideways, past the column;
         // the undeclared page between takes the largest share.
         let beside = |page: &IVec3| page.xz() != IVec2::ZERO;
-        let (paths, gap) = tallied(None);
+        let (paths, gap, heading) = tallied(None);
         assert!(paths > 0, "paths are counted");
+        // Rays from the floor reach it heading up.
+        let heading = heading.as_vec3().normalize_or_zero();
+        assert!(heading.y > 0.7, "{heading}");
         let between = gap.get(&IVec3::Y).copied().unwrap_or(0);
         assert!(between > 0, "{gap:?}");
         assert!(gap.values().all(|&weight| weight <= between), "{gap:?}");
@@ -1521,7 +1528,7 @@ pub(super) mod tests {
             gap.keys().all(|page| *page == IVec3::Y || beside(page)),
             "{gap:?}"
         );
-        let (_, air) = tallied(Some(vec![AIR; volume_len(PAGE_SIZE)]));
+        let (_, air, _) = tallied(Some(vec![AIR; volume_len(PAGE_SIZE)]));
         assert!(
             air.keys().all(beside),
             "declared air is crossed, not tallied: {air:?}"

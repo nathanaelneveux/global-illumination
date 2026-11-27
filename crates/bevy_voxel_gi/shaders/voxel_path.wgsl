@@ -64,9 +64,11 @@ const CACHE_MIN_SAMPLES: u32 = 16u;
 
 // Demand evidence (`demand.rs`): how much traced light ended at undeclared
 // space, per page. Words 0-3: overflowed tallies, counted paths (one in 64),
-// counted sun corners (one in 8), reserved. Then DEMAND_SLOTS slots of four
+// counted sun corners (one in 8), reserved. Then DEMAND_SLOTS slots of eight
 // words: key (page mod 2048/1024/1024 plus an occupied bit), path weight,
-// sun weight, reserved. Weights are 1/64ths. The CPU reads and clears it.
+// sun weight, then the weighted sum of the rays' directions (x, y, z, as
+// two's-complement 1/64ths), and three reserved. Weights are 1/64ths. The
+// CPU reads and clears it.
 @group(0) @binding(11) var<storage, read_write> demand_tally: array<atomic<u32>>;
 const DEMAND_SLOTS: u32 = 4096u;
 const DEMAND_SCALE: f32 = 64.0;
@@ -74,7 +76,7 @@ const DEMAND_SCALE: f32 = 64.0;
 // by the caller that knows its share of the sample (0: not tallied).
 var<private> demand_weight: f32;
 
-fn note_demand(region: vec3<i32>, weight: f32, channel: u32) {
+fn note_demand(region: vec3<i32>, weight: f32, channel: u32, direction: vec3<f32>) {
     if weight <= 0.0 { return; }
     let page = bitcast<vec3<u32>>(region >> vec3<u32>(1u));
     let key = 0x80000000u | (page.x & 2047u) | ((page.y & 1023u) << 11u) | ((page.z & 1023u) << 21u);
@@ -82,10 +84,14 @@ fn note_demand(region: vec3<i32>, weight: f32, channel: u32) {
     if amount == 0u { return; }
     var slot = pcg(key) & (DEMAND_SLOTS - 1u);
     for (var probe = 0u; probe < 8u; probe += 1u) {
-        let base = 4u + slot * 4u;
+        let base = 4u + slot * 8u;
         let claimed = atomicCompareExchangeWeak(&demand_tally[base], 0u, key);
         if claimed.exchanged || claimed.old_value == key {
             atomicAdd(&demand_tally[base + 1u + channel], amount);
+            let heading = bitcast<vec3<u32>>(vec3<i32>(round(direction * f32(amount))));
+            atomicAdd(&demand_tally[base + 3u], heading.x);
+            atomicAdd(&demand_tally[base + 4u], heading.y);
+            atomicAdd(&demand_tally[base + 5u], heading.z);
             return;
         }
         slot = (slot + 1u) & (DEMAND_SLOTS - 1u);
@@ -275,7 +281,7 @@ fn trace(origin: vec3<f32>, direction: vec3<f32>, max_distance: f32) -> RayResul
     if BUDGETED_RAYS && result.status == 2u && result.material == 0xffffffffu { result.status = 0u; }
     // Unknown, or sky assumed through undeclared space: the sample's light
     // depends on what that page holds.
-    if result.material == UNDECLARED { note_demand(result.voxel, demand_weight, 0u); }
+    if result.material == UNDECLARED { note_demand(result.voxel, demand_weight, 0u, direction); }
     return result;
 }
 
@@ -299,7 +305,7 @@ fn sky_corner_visibility(position: vec3<f32>) -> u32 {
         // evaluation in eight is counted.
         if bit == 0u && (pcg(bitcast<u32>(position.x) ^ pcg(bitcast<u32>(position.y) ^ pcg(bitcast<u32>(position.z)))) & 7u) == 0u {
             atomicAdd(&demand_tally[2], 1u);
-            if visibility == 0u && gap_crossed { note_demand(gap_region, 1.0, 1u); }
+            if visibility == 0u && gap_crossed { note_demand(gap_region, 1.0, 1u, direction); }
         }
         if visibility == 2u { word = 0u; break; }
         if visibility == 0u { word |= 1u << bit; }
