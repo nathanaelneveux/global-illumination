@@ -25,6 +25,35 @@ const SCALE: f32 = 64.0;
 const PATH_SAMPLING: f32 = 64.0;
 /// The share of traced light a page needs to be requested.
 const FLOOR: f32 = 2e-4;
+
+/// Diagnostics (experimental): `VOXEL_GI_DEMAND_FLOOR` overrides the floor,
+/// and `VOXEL_GI_DEMAND_TRACE=<file>` appends how the tally's weight spreads
+/// over pages every eight readbacks.
+fn floor() -> f32 {
+    static FLOOR_OVERRIDE: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *FLOOR_OVERRIDE.get_or_init(|| {
+        std::env::var("VOXEL_GI_DEMAND_FLOOR")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(FLOOR)
+    })
+}
+fn trace(line: std::fmt::Arguments) {
+    use std::io::Write;
+    static TRACE: std::sync::OnceLock<Option<std::sync::Mutex<std::fs::File>>> =
+        std::sync::OnceLock::new();
+    let file = TRACE.get_or_init(|| {
+        let path = std::env::var_os("VOXEL_GI_DEMAND_TRACE")?;
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path);
+        file.ok().map(std::sync::Mutex::new)
+    });
+    if let Some(file) = file {
+        let _ = writeln!(file.lock().unwrap(), "{line}");
+    }
+}
 /// Requests published at most.
 const MAX_REQUESTS: usize = 1024;
 /// What one readback's estimate keeps of the last (about a 1 s half-life at
@@ -70,6 +99,8 @@ pub(crate) struct Estimate {
     corners: f32,
     /// Tallies that found no slot, decayed (diagnostics).
     overflow: f32,
+    /// Rankings so far, for `VOXEL_GI_DEMAND_TRACE`.
+    traces: u64,
 }
 
 impl Estimate {
@@ -95,19 +126,47 @@ impl Estimate {
         let mut requests = Vec::new();
         let paths = self.paths.max(1.0) * PATH_SAMPLING * SCALE;
         let corners = self.corners.max(1.0) * SCALE;
+        let floor = floor();
+        let mut spread = [(0usize, 0f32); 4];
         self.pages.retain(|&page, &mut (path, sun)| {
             let need = path / paths + sun / corners;
-            if need >= FLOOR && !declared(page) {
-                requests.push(PageRequest { page, need });
+            if !declared(page) {
+                for (band, limit) in [floor, floor * 0.1, floor * 0.01, 0.0].iter().enumerate() {
+                    if need >= *limit {
+                        spread[band].0 += 1;
+                        spread[band].1 += need;
+                        break;
+                    }
+                }
+                if need >= floor {
+                    requests.push(PageRequest { page, need });
+                }
             }
-            need >= FLOOR * 0.01
+            need >= floor * 0.01
         });
+        self.traces += 1;
+        if self.traces.is_multiple_of(8) {
+            trace(format_args!(
+                "GI demand: undeclared pages (count, total share) at or above the floor {:?}, \
+                     a tenth of it {:?}, a hundredth {:?}, below {:?}; paths {:.0}, corners {:.0}, \
+                     overflow {:.0}",
+                spread[0], spread[1], spread[2], spread[3], self.paths, self.corners, self.overflow
+            ));
+        }
         requests.sort_unstable_by(|a, b| {
             b.need
                 .total_cmp(&a.need)
                 .then(a.page.to_array().cmp(&b.page.to_array()))
         });
         requests.truncate(MAX_REQUESTS);
+        if self.traces.is_multiple_of(8) {
+            let top: Vec<_> = requests
+                .iter()
+                .take(12)
+                .map(|r| (r.page.to_array(), r.need))
+                .collect();
+            trace(format_args!("  top requests {top:?}"));
+        }
         requests
     }
 }
