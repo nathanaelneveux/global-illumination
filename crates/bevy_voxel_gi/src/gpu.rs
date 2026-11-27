@@ -1509,14 +1509,21 @@ pub(super) mod tests {
             }
             (words[1], pages)
         };
+        // Rays also leave the declared bounds sideways, past the column;
+        // the undeclared page between takes the largest share.
+        let beside = |page: &IVec3| page.xz() != IVec2::ZERO;
         let (paths, gap) = tallied(None);
         assert!(paths > 0, "paths are counted");
         let between = gap.get(&IVec3::Y).copied().unwrap_or(0);
-        let total: u32 = gap.values().sum();
-        assert!(between > 0 && between == total, "{gap:?}");
+        assert!(between > 0, "{gap:?}");
+        assert!(gap.values().all(|&weight| weight <= between), "{gap:?}");
+        assert!(
+            gap.keys().all(|page| *page == IVec3::Y || beside(page)),
+            "{gap:?}"
+        );
         let (_, air) = tallied(Some(vec![AIR; volume_len(PAGE_SIZE)]));
         assert!(
-            air.is_empty(),
+            air.keys().all(beside),
             "declared air is crossed, not tallied: {air:?}"
         );
     }

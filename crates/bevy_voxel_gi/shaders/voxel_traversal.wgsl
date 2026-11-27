@@ -12,10 +12,12 @@ struct RayResult {
     normal: vec3<f32>,
 }
 // `material` of a strict ray that stopped at a region missing from the
-// directory (undeclared space): `voxel` holds that region's coordinates and
-// `status` says whether declared geometry lay beyond it (2) or not (0).
+// directory or left the declared bounds (undeclared space): `voxel` holds
+// that region's coordinates and `status` says whether declared geometry lay
+// beyond it (2) or not (0).
 const UNDECLARED: u32 = 0xfffffffeu;
-// The first missing region a `visible_geometry` ray crossed as air, for
+// The first missing region a `visible_geometry` ray crossed as air, or the
+// first region past the declared bounds it left through, for
 // demand (`gap_crossed` says whether there was one). Reset by every trace.
 var<private> gap_region: vec3<i32>;
 var<private> gap_crossed: bool;
@@ -162,7 +164,21 @@ fn trace_domain_limited(origin: vec3<f32>, direction: vec3<f32>, max_distance: f
         if distance > max_distance { return result; }
         let voxel = vec3<i32>(floor(position));
         let region = voxel >> vec3<u32>(4u);
-        if !in_bounds(region) { return result; }
+        if !in_bounds(region) {
+            // Leaving everything declared is still a guess that the space
+            // beyond is empty: mark the first page outside for demand, as
+            // for a gap inside (status stays escaped).
+            if visible_geometry {
+                if !gap_crossed {
+                    gap_crossed = true;
+                    gap_region = region;
+                }
+            } else {
+                result.material = UNDECLARED;
+                result.voxel = region;
+            }
+            return result;
+        }
         if any(last_region != region) {
             let index = lookup_region(region);
             if index == 0xffffffffu {
