@@ -303,6 +303,7 @@ fn scene_edits_reach_view_history_without_world_cache_pages() {
         let retention = gi::retention::SpatialHistory::event(change, &[bounds.min]);
         runtime.scene_task = Some(AsyncComputeTaskPool::get().spawn(async move {
             gi::SceneBuildResult {
+                faces: Vec::new(),
                 scene,
                 changed: true,
                 transport_changed: true,

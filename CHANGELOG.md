@@ -4,6 +4,22 @@ All notable changes to `bevy_voxel_gi`, `bevy_voxel_gi_bvw` and `bevy_voxel_gi_d
 The crates share one version. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Changed
+
+- `VoxelGiDemand` lists undeclared pages GI expects geometry in, ranked by
+  the light they may change, instead of ranking every page near the
+  cameras and sun columns, buried and empty ones included. Read
+  `requests()` when `generation()` changes and evict by `need(page)`;
+  `new`, `priority`, `pages`, `limit`, `cameras`, `suns` and
+  `receiver_radius` are gone. Experimental, unmeasured.
+
+### Added
+
+- `VoxelGiInput::pages_empty` and `pages_unknown`: declare boxes of empty
+  space, which demand never requests. They cost one bit per page.
+
 ## [0.2.0] - 2026-11-16
 
 ### Changed

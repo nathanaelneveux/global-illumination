@@ -80,7 +80,7 @@ use bevy::prelude::*;
 use bevy::tasks::Task;
 
 pub use camera::VoxelGiCamera;
-pub use demand::VoxelGiDemand;
+pub use demand::{PageRequest, VoxelGiDemand};
 use field::ReceiverField;
 pub use settings::{
     FarTierMeasure, FarTierSettings, TransportSettings, VoxelGiQuality, VoxelGiSettings,
@@ -297,6 +297,11 @@ struct VoxelGiRuntime {
     /// The active `VoxelGiCamera`s' positions this frame (`pages::track_cameras`).
     /// Residency, demand, scene builds and dispatch all rank by these.
     cameras: Vec<Vec3>,
+    /// What the host declared, as demand ranks it: pages with their faces,
+    /// and space declared empty. Ingestion and scene publication write it.
+    knowledge: Arc<world::PageKnowledge>,
+    /// The demand ranking in flight (`demand::update`).
+    ranker: demand::Ranker,
     /// Bounds of `loaded_pages`: the host's declared geometry interest.
     interest: pages::Interest,
     dirty_pages: HashSet<IVec3>,
@@ -366,6 +371,8 @@ impl Default for VoxelGiRuntime {
             transport: TransportSettings::default(),
             loaded_pages: HashSet::new(),
             cameras: Vec::new(),
+            knowledge: default(),
+            ranker: default(),
             interest: default(),
             dirty_pages: HashSet::new(),
             full_resample_pages: HashSet::new(),
@@ -420,6 +427,8 @@ struct SceneBuildResult {
     /// Pages rescanned or retired for the receiver radius alone.
     receivers_changed: bool,
     exact_edits: Vec<IVec3>,
+    /// The faces of the pages this build sampled, for demand's knowledge.
+    faces: Vec<(IVec3, world::PageFaces)>,
     /// Dirty pages the build left for the next one (out of dense budget),
     /// with their full-resample flags.
     deferred: Vec<(IVec3, bool)>,

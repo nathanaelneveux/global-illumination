@@ -152,9 +152,13 @@ Tell GI whenever the world changes:
 GI lights the pages you declare and treats the rest as empty. If you stream
 only what the camera sees, light changes when you turn: the walls behind
 the camera stop bouncing light, and terrain toward the sun stops casting
-shadows. `VoxelGiDemand` ranks pages by GI's need for them, from the cameras
-outward and along each sun's shadow column. Spend a loading budget in that
-order. If you keep everything near the camera loaded, you can ignore it.
+shadows. `VoxelGiDemand` lists the undeclared pages GI's light would use,
+most needed first: where a surface you declared continues, within reach
+of what the cameras see or toward a sun. Load them in that order as far
+as your budget allows. Declare space you know is empty with
+`VoxelGiInput::pages_empty`, so GI never asks for it, and evict the pages
+with the lowest `need` first. If you keep everything near the camera
+loaded, you can ignore it.
 
 To watch an edit change the light, run the
 [`edits` example](https://github.com/nathanaelneveux/global-illumination/blob/HEAD/crates/bevy_voxel_gi/examples/edits.rs):

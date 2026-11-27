@@ -20,11 +20,17 @@ pub struct VoxelGiInput {
     pub(super) edits: HashMap<IVec3, u16>,
     pub(super) complete_edit_tracking: bool,
     pub(super) all_loaded: bool,
+    /// Inclusive page boxes declared empty (`true`) or unknown again.
+    pub(super) emptiness: Vec<(IVec3, IVec3, bool)>,
 }
 
 impl VoxelGiInput {
     pub(super) fn is_idle(&self) -> bool {
-        self.pages.is_empty() && self.voxels.is_empty() && self.edits.is_empty() && !self.all_loaded
+        self.pages.is_empty()
+            && self.voxels.is_empty()
+            && self.edits.is_empty()
+            && !self.all_loaded
+            && self.emptiness.is_empty()
     }
 }
 
@@ -61,6 +67,24 @@ impl VoxelGiInput {
     /// from the source. With [`Self::tracked`], report the writes separately.
     pub fn page_changed(&mut self, page: IVec3) {
         self.pages.push((page, PageEvent::Changed));
+    }
+
+    /// Every page in the inclusive box (page coordinates) holds nothing.
+    ///
+    /// GI's demand never asks for empty space, and treats it as space light
+    /// crosses. Declare what you have proven empty, in boxes as large as
+    /// your proofs: chunks that generated empty, or regions your generator
+    /// knows are open. Empty pages cost GI one bit each, with no samples.
+    /// A page loaded later is no longer empty; [`Self::pages_unknown`]
+    /// withdraws the declaration.
+    pub fn pages_empty(&mut self, min: IVec3, max: IVec3) {
+        self.emptiness.push((min.min(max), min.max(max), true));
+    }
+
+    /// Withdraws [`Self::pages_empty`] for the inclusive box: GI no longer
+    /// knows what the pages hold.
+    pub fn pages_unknown(&mut self, min: IVec3, max: IVec3) {
+        self.emptiness.push((min.min(max), min.max(max), false));
     }
 
     /// A page was unloaded: its geometry and receivers leave GI.
