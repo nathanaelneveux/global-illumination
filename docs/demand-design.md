@@ -160,3 +160,29 @@ the noise. Lane loads are chunks the ambient lane loaded for demand.
   toward declared geometry are dropped: the cliff's coverage fell to 0.78.
 
 Raw runs: `target/demand-rays/` (`run.sh`, `stats.py`, `flip.sh`).
+
+## Belief against rays on the same tracer (2026-11-27)
+
+Belief with the caves fix (`claude/caves-demand-aa4068` `b0b766a`) plus the
+air fix, branch `explore/demand-belief-air` `a945949`, against rays
+(`2365929`). Same engine (`1ec68a5`), two interleaved rounds each, FLIP
+against the same window reference. Repeats agree to 0.0001–0.001. Reference
+noise is a second window run (and the belief build's window).
+
+| Scene | Lane loads: belief / rays | FLIP: belief / rays | Reference noise |
+|---|---|---|---|
+| cliff | 1,264 / 2,195 | 0.0149 / 0.0067 | 0.0002–0.0007 |
+| cavern | 114 / 48 | 0.0112–0.0119 / 0.0254–0.0263 | 0.0071–0.0113 |
+| canyon | 105 / 56 | 0.0071 / 0.0066 | 0.0045–0.0055 |
+| caves | 0 / 0 | 0.0097–0.0102 / 0.0094–0.0098 | 0.0093–0.0100 |
+| narrow torus | 0 / 0 | 0.0059 / 0.0057 | 0.0023–0.0025 |
+| `terrain-gi` | 171 / 178 | 0.0069–0.0073 / 0.0069–0.0070 | 0.0064 |
+
+- **Neither wins everywhere.** They tie on canyon, caves, torus and
+  `terrain-gi`. Belief matches the cavern within the reference's noise;
+  rays fall 2–3× outside it. Rays get the cliff closer (0.0067 against
+  0.0149), with 1.7× the loads, mostly empty sky.
+- **Neither matches the cliff.** Now that the reference bounces light
+  through declared air, the plain and face that light the visible ground
+  matter more than the earlier belief scores (0.0007, against a reference
+  without that bounce) showed.
