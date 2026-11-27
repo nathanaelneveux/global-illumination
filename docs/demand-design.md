@@ -194,3 +194,29 @@ work.
   with at most 25% of its generated chunks, and p99 stays within paired
   noise. A fixture where `sphere` gains nothing over no demand doesn't
   discriminate between them and is replaced.
+
+## Results (engine, 2026-11-27)
+
+The engine's experiment branch `experiment/gi-belief-demand` (`06a6de8`,
+notes in its `docs/gi-integration.md`) follows these requests and declares
+held air empty. It was run against GI 0.2's demand on four scenes where
+geometry the camera does not see decides its light. The reference loads
+the whole view window. Each capture is scored by FLIP mean against that
+reference, and a repeat of the reference sets the noise.
+
+| Scene | Lane loads, 0.2 / new | FLIP mean to reference: none / 0.2 / new |
+|---|---|---|
+| cliff behind the camera, sun behind it | 6,381 / 1,568 | 0.51 / 0.0006 / 0.0007 |
+| cavern lit through shafts | 3,953 / 137 | 0.31 / 0.005 / 0.006 |
+| canyon | 4,233 / 142 | 0.009 / 0.005 / 0.005 |
+| spaghetti caves with lamps | 5,735 / 1,580 | 0.010 / 0.009 / 0.010 |
+
+- **What demand fixes.** Without it, the cliff's shadow is missing and sky
+  leaks into the sealed cavern. The new demand matches the reference there
+  with a quarter and a thirtieth of 0.2's loads.
+- **Where it changes nothing.** The canyon and the caves look the same with
+  no demand. Their light depends on what is already in view or kept loaded
+  near the player.
+- **Cost.** On `terrain-gi` the lane loads 1,578 chunks instead of 4,841,
+  with captures unchanged. Engine memory roughly halves on every scene,
+  and frame times are unchanged.
