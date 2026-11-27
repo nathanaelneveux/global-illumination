@@ -251,3 +251,32 @@ Single runs; FLIP against the same window references as above.
   nothing visible there.
 - Hints with the lower floor are the first variant at or near the
   reference on every scene where demand matters.
+
+## Empty space and the page level (2026-11-27)
+
+Declared emptiness is a uniform air page, the same as an air page a host
+loads. GPU geometry got a page level instead of a separate structure for it
+(`gpu_scene.rs`): the directory is keyed by page; a uniform page has one
+header (an air page keeps its regions' skip boxes), and a mixed page points
+at its eight regions' headers in one block.
+
+Tried and replaced on the way, all measured on the engine fixtures:
+- **A bitmask table of declared-empty pages** beside the regions (`122f76b`,
+  reverted): memory fell, but the regions' distance field could not see the
+  declared pages, and view tracing slowed 0.3-0.6 ms.
+- **Page entries beside region entries** (`804efac`): one lookup of each
+  kind per region entered; terrain +0.9 ms a frame.
+- **A page header with an 8-word table of region indices**: four dependent
+  reads per region; every scene +0.4-0.8 ms.
+
+Now, in interleaved pairs against the region-only build (full window):
+
+| Scene | GI packed geometry | Frame p50 |
+|---|---|---|
+| `terrain-gi` | 12.65 -> 8.32 MB | +0.5-0.7 ms |
+| canyon | 4.25 -> 2.02 MB | +0.37 ms |
+| cliff | 6.64 -> 2.42 MB | +0.2-0.25 ms |
+
+Single runs: torus 3.27 -> 0.97 MB, cavern 4.83 -> 2.56, caves 13.91 ->
+11.77. GI's view tracing accounts for 0.1-0.2 ms of terrain's cost; the rest
+is outside GI's view passes and not yet attributed.
