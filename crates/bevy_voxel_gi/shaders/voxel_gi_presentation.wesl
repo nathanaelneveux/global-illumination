@@ -64,13 +64,33 @@ var<storage, read> far_cells: FarCells;
 
 // #include voxel_traversal.wgsl
 
+// The voxel this fragment looked up last and its cell (material, stride
+// log2): indirect light, sunlight and emission each ask about the same
+// voxel, and through separate entry points the compiler cannot share the
+// lookups.
+var<private> pixel_voxel: vec3<i32> = vec3(0x7fffffff);
+var<private> pixel_value: vec2<u32>;
+fn pixel_cell(voxel: vec3<i32>) -> vec2<u32> {
+    if any(voxel != pixel_voxel) {
+        pixel_voxel = voxel;
+        pixel_value = voxel_cell(voxel);
+    }
+    return pixel_value;
+}
+fn pixel_stride(voxel: vec3<i32>) -> i32 {
+    return 1 << pixel_cell(voxel).y;
+}
+fn pixel_material(voxel: vec3<i32>) -> u32 {
+    return pixel_cell(voxel).x;
+}
+
 // The per-pixel tier's ownership test, exactly as it and discovery compute
 // it (`pixel_owned` in voxel_view_pixels.wgsl; mode in grid.w bits 1-2).
 fn pixel_owned(voxel: vec3<i32>, face: u32) -> bool {
     let grid = far_cells.grid.w;
     if (grid & 1u) == 0u || face >= 6u { return false; }
     let mode = (grid >> 1u) & 3u;
-    let s = select(1, voxel_stride(voxel), mode == 2u);
+    let s = select(1, pixel_stride(voxel), mode == 2u);
     let ray = vec3<f32>(voxel & vec3(-s)) + 0.5 * f32(s) - far_cells.camera.xyz;
     if dot(ray, far_cells.axis.xyz) <= 0.0 { return false; }
     let side = f32(s) * far_cells.axis.w / length(ray);
@@ -140,7 +160,7 @@ fn far_irradiance(pixel: vec2<f32>, position: vec3<f32>, normal: vec3<f32>) -> v
     if any(uv < vec2(0.0)) || any(uv >= vec2(1.0)) { return vec4(0.0); }
     // Exact keys need the face's axis, not the interpolated mesh normal.
     let face = face_index_of(normal);
-    let s = voxel_stride(vec3<i32>(floor(position - normal * 0.01)));
+    let s = pixel_stride(vec3<i32>(floor(position - normal * 0.01)));
     let voxel = vec3<i32>(floor(position - normal * 0.01)) & vec3(-s);
     let surface = vec3<f32>(voxel) + f32(s) * (0.5 + 0.5 * vec3<f32>(FACE_NORMALS[face]));
     let exact = far_face_index(voxel, face, surface);
@@ -249,7 +269,7 @@ fn far_sun(position: vec3<f32>, normal: vec3<f32>, footprint: f32) -> vec4<f32> 
     let axis = select(vec3(0.0), sign(normal), abs(normal) == vec3(dominant));
     let face = face_index_of(axis);
     // A coarse block's corners are its block corners, `s` voxels apart.
-    let s = voxel_stride(vec3<i32>(floor(position - axis * 0.01)));
+    let s = pixel_stride(vec3<i32>(floor(position - axis * 0.01)));
     let voxel = vec3<i32>(floor(position - axis * 0.01)) & vec3(-s);
     let surface = vec3<f32>(voxel) + f32(s) * (0.5 + axis * 0.5);
     var u = vec3<i32>(0, s, 0);
@@ -378,7 +398,7 @@ fn corner_irradiance(position: vec3<f32>, normal: vec3<f32>) -> vec4<f32> {
     if transport_settings.enabled == 0u {
         return vec4(0.0);
     }
-    let s = voxel_stride(vec3<i32>(floor(position - normal * 0.01)));
+    let s = pixel_stride(vec3<i32>(floor(position - normal * 0.01)));
     let voxel = vec3<i32>(floor(position - normal * 0.01)) & vec3(-s);
     var face = 0u;
     var u = vec3<i32>(0, s, 0);
@@ -474,7 +494,7 @@ fn indirect_light(pixel: vec2<f32>, position: vec3<f32>, normal: vec3<f32>) -> I
     var far = vec4(0.0);
     if pixel_owned(voxel, face_index_of(normal)) {
         // Far tier; receivers only fill its holes.
-        far = pixel_irradiance(pixel, position, normal, voxel_stride(voxel));
+        far = pixel_irradiance(pixel, position, normal, pixel_stride(voxel));
         if far.w > 0.0 { out.coverage = vec3(0.0, 1.0, 1.0); }
         else if far_view.shape.z != 0u {
             far = far_irradiance(pixel, position, normal);
@@ -511,7 +531,7 @@ fn sunlight_reference(position: vec3<f32>, normal: vec3<f32>) -> vec3<f32> {
 /// The emitted light of the voxel under a face (zero for air or before GI's
 /// first scene). Every camera has it, GI camera or not.
 fn emission(position: vec3<f32>, normal: vec3<f32>) -> vec3<f32> {
-    let material = voxel_material(vec3<i32>(floor(position - normal * 0.01)));
+    let material = pixel_material(vec3<i32>(floor(position - normal * 0.01)));
     if material >= 256u { return vec3(0.0); }
     return far_view.optical[material * 4u + 2u].rgb;
 }
@@ -588,5 +608,5 @@ fn diagnostic_view(
 fn face_in_geometry(position: vec3<f32>, normal: vec3<f32>) -> bool {
     let voxel = vec3<i32>(floor(position - normal * 0.01));
     let face = face_index_of(normal);
-    return voxel_material(voxel) != 256u && voxel_material(voxel + FACE_NORMALS[face]) == 256u;
+    return pixel_material(voxel) != 256u && pixel_material(voxel + FACE_NORMALS[face]) == 256u;
 }
