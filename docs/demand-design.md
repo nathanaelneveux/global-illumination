@@ -303,27 +303,61 @@ and temporary files on the external disk, raw kernel traces removed),
 | region-only, memo | 6.46-6.48 ms | 12.84-12.88 ms | 12.65 MB |
 | page directory, memo | 6.55-6.66 ms | 12.96-13.06 ms | 8.52 MB |
 
-Three interleaved rounds (2026-11-28) put the remaining gap at **+0.02 to
-+0.07 ms main pass** (6.445-6.477 region-only against 6.463-6.545 pages);
-frame p50 is indistinguishable (12.97-13.06 ms both). Two rounds had read
-as 0.1-0.2 ms. It is not two levels: both builds make the same dependent
-reads (hash probe, entry, header, payload). Bisected:
-- **The lookup's arithmetic, in the material.** The page build's lookup
-  arithmetic added to region-only (on region words, so results are
-  unchanged) costs it +0.06-0.08 ms: the whole gap. The page data layout
-  costs nothing.
-- **Not recovered by removing it.** Directory words as uniform nodes,
-  `(first header << 3) | child mask` with mask 0 for a solid page and 7 for
-  a mixed one, replace the tag test and `select` and the second miss test;
-  every level can descend the same way, and a coarser one would reuse it.
-  Kept, at the same speed (6.527-6.551 ms). Keeping the page's node in the
-  traversal loop between its regions, as the loop keeps a region's header:
-  no faster (6.538-6.548), not kept. Tracing far-tier and corner sun rays
-  through one call instead of two: both builds +0.2 ms, not kept.
-- **No spills.** Instruments records compiler spills for GI's compute
-  kernels (the page build no more than region-only), none for the main
-  pass. Counters and the shader profiler need a counter set configured in
-  Instruments; per-line cost needs Xcode's GPU capture.
+Three interleaved rounds (2026-11-28) put the remaining gap at **+0.06 ms
+main pass** (6.47 region-only, 6.53-6.54 pages); frame p50 was
+indistinguishable. It is not two levels: both builds make the same
+dependent reads (hash probe, entry, header, payload).
 
-What remains (~0.9% of the main pass) looks like Metal's code generation
-for the material rather than work that source can remove.
+## The traversal loop's shape (2026-11-28)
+
+The gap was never the cost of a level. Measured per encoder (a main pass
+the GPU splits into several intervals counts once; `mainpass.py` beside
+the traces), one shader repeats within 0.005 ms, with an occasional launch
+about 0.1 ms slower in the main pass alone; variants of the material alone
+were swapped at launch without a rebuild. What the main pass costs follows
+the loop's control flow, not its arithmetic:
+
+| Material's traversal | Main pass |
+|---|---|
+| region-only build | 6.47 ms |
+| region-only + the page lookup's arithmetic (results unchanged) | 6.54 |
+| pages, tag test and `select` | 6.543 |
+| pages, node words (`(first header << 3) \| child mask`) | 6.531 |
+| + page node kept between its regions | 6.541 |
+| + the material's unused gap bookkeeping removed | 6.63 |
+| + far-tier and corner sun rays through one call | +0.20 (both builds) |
+| + one loop exit, result built after it | 6.559 |
+| **+ one step for every level** | **6.432** |
+| **+ bounds folded into the ray's distance limit** | **6.335** |
+| **+ a missing region crossed is an air region** | **6.313** |
+| **+ level dispatch flattened** | **6.175-6.183** |
+
+Arithmetic is nearly free (node words: 0.012 ms). Branches and exits in
+the loop body are not: fragments run in groups that share an instruction
+stream, so a group pays for every path any of its rays takes. The loop
+now has one shape for every level:
+- each level (region, brick, voxel) only chooses the box to skip (its
+  cell, extents and size) or the material hit, and one `advance_box`
+  steps the ray; there were four inlined copies;
+- the declared bounds are part of the ray's distance limit (the entry
+  test already finds where it leaves them), so there is no bounds test
+  or exit per step; rounding at the boundary is settled in the exit path;
+- a missing region a `visible_geometry` ray crosses is cached as an air
+  region with a bare box, like any other;
+- the dispatch is two nested branches, not four with else chains.
+
+Ray results are identical (the traversal microbenchmark's statuses match;
+it runs 3.4-3.8 ms against 4.06-4.14). Whole build, `terrain-gi` full
+window, 1440p, M4, three interleaved rounds:
+
+| Build | Main pass | Far view GI | Frame p50 |
+|---|---|---|---|
+| region-only, memo | 6.48 ms | 3.70 ms | 13.03-13.05 ms |
+| pages, node words | 6.53 ms | 3.70 ms | 13.05-13.16 ms |
+| pages, one-step loop | 6.19 ms | 3.46-3.48 ms | 12.51 ms |
+
+Not explained: why removing the material's unused gap bookkeeping, or a
+single loop exit, costs 0.1 ms. Instruments records compiler spills only
+for GI's compute kernels and none for the main pass; its counters and
+shader profiler need a counter set configured in the app, and Apple's
+offline `metal` compiler is a separate download that is not installed.

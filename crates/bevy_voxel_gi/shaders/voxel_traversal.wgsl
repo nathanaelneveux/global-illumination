@@ -178,88 +178,100 @@ fn trace_domain_limited(origin: vec3<f32>, direction: vec3<f32>, max_distance: f
     if far < max(near, 0.0) { return result; }
     var distance = max(near, 0.0) + 0.001;
     var position = origin + direction * distance;
+    // The ray ends at its reach or where it leaves the declared bounds.
+    let limit = min(max_distance, far);
     var last_region = vec3<i32>(0x7fffffff);
     var metadata = vec4<u32>(0u);
     for (var step = 0u; step < max_steps; step += 1u) {
-        if distance > max_distance { return result; }
         let voxel = vec3<i32>(floor(position));
         let region = voxel >> vec3<u32>(4u);
-        if !in_bounds(region) {
-            // Leaving everything declared is still a guess that the space
-            // beyond is empty: mark the first page outside for demand, as
-            // for a gap inside (status stays escaped).
-            if visible_geometry {
-                if !gap_crossed {
-                    gap_crossed = true;
-                    gap_region = region;
+        if distance > limit {
+            // Leaving everything declared (the bounds' far side, within
+            // reach) is still a guess that the space beyond is empty: mark
+            // the first page outside for demand, as for a gap inside
+            // (status stays escaped). Rounding can leave the position just
+            // inside: the first region outside is then the next one.
+            if distance <= max_distance {
+                var outside = region;
+                if in_bounds(region) {
+                    let exit = advance_box(position, direction, region, vec3(0), vec3(0), 16.0);
+                    outside = vec3<i32>(floor(position + direction * exit.w)) >> vec3<u32>(4u);
                 }
-            } else {
-                result.material = UNDECLARED;
-                result.voxel = region;
+                if visible_geometry {
+                    if !gap_crossed {
+                        gap_crossed = true;
+                        gap_region = outside;
+                    }
+                } else {
+                    result.material = UNDECLARED;
+                    result.voxel = outside;
+                }
             }
             return result;
         }
+        // Each level only chooses the box to skip (its cell, extents and
+        // size) or the material hit; one step below advances the ray.
         if any(last_region != region) {
             // One lookup per region entered, page then slot; keeping the
             // page's node between its regions measured no faster.
             let node = region_word(region);
             if node == MISSING {
-                if visible_geometry {
-                    if !gap_crossed {
-                        gap_crossed = true;
-                        gap_region = region;
-                    }
-                    let advance = advance_box(position, direction, region, vec3(0), vec3(0), 16.0);
-                    distance += advance.w;
-                    position += direction * advance.w;
-                    normal = advance.xyz;
-                    continue;
+                if !visible_geometry {
+                    result.status = select(0u, 2u, geometry_ahead(position, direction, max_distance - distance));
+                    result.material = UNDECLARED;
+                    result.voxel = region;
+                    return result;
                 }
-                result.status = select(0u, 2u, geometry_ahead(position, direction, max_distance - distance));
-                result.material = UNDECLARED;
-                result.voxel = region;
-                return result;
+                if !gap_crossed {
+                    gap_crossed = true;
+                    gap_region = region;
+                }
+                // Crossed as air: an empty region with a bare box.
+                metadata = vec4<u32>(1u, 0u, 0u, 0u);
+            } else {
+                metadata = regions[page_region(node, region)];
             }
-            metadata = regions[page_region(node, region)];
             last_region = region;
         }
-        var advance = vec4(0.0);
-        if metadata.x == 1u {
-            advance = advance_box(position, direction, region, unpack_bytes(metadata.z), unpack_bytes(metadata.w), 16.0);
-        } else {
-            var material = metadata.y;
-            if metadata.x == 3u {
-                let local = vec3<u32>(voxel & vec3<i32>(15));
-                let brick = local / 4u;
-                let brick_data = cells[metadata.y + (brick.z * 4u + brick.y) * 4u + brick.x];
-                let brick_state = brick_data & 3u;
-                if brick_state == 0u {
-                    let extents = brick_data >> 2u;
-                    advance = advance_box(position, direction, region * 4 + vec3<i32>(brick), negative_extents(extents), positive_extents(extents), 4.0);
-                    material = 256u;
-                } else if brick_state == 1u {
-                    material = brick_data >> 2u;
-                } else {
-                    let inner = local & vec3<u32>(3u);
-                    let index = (inner.z * 4u + inner.y) * 4u + inner.x;
-                    let word = cells[(brick_data >> 2u) + index / 2u];
-                    let cell = (word >> ((index & 1u) * 16u)) & 65535u;
-                    material = select(256u, cell >> 1u, (cell & 1u) != 0u);
-                    if material == 256u {
-                        let extents = cell >> 1u;
-                        advance = advance_box(position, direction, voxel, negative_extents(extents), positive_extents(extents), 1.0);
-                    }
-                }
+        // The region: air with its box, or one material throughout.
+        var cell = region;
+        var size = 16.0;
+        var negative = unpack_bytes(metadata.z);
+        var positive = unpack_bytes(metadata.w);
+        var material = select(metadata.y, 256u, metadata.x == 1u);
+        if metadata.x == 3u {
+            // Its brick: empty with a box, one material, or cells.
+            let local = vec3<u32>(voxel & vec3<i32>(15));
+            let brick = local / 4u;
+            let brick_data = cells[metadata.y + (brick.z * 4u + brick.y) * 4u + brick.x];
+            let brick_state = brick_data & 3u;
+            var extents = brick_data >> 2u;
+            cell = region * 4 + vec3<i32>(brick);
+            size = 4.0;
+            material = select(256u, extents, brick_state == 1u);
+            if brick_state == 2u {
+                // Its voxel: solid, or empty with a box.
+                let inner = local & vec3<u32>(3u);
+                let index = (inner.z * 4u + inner.y) * 4u + inner.x;
+                let word = cells[(brick_data >> 2u) + index / 2u];
+                let value = (word >> ((index & 1u) * 16u)) & 65535u;
+                extents = value >> 1u;
+                cell = voxel;
+                size = 1.0;
+                material = select(256u, extents, (value & 1u) != 0u);
             }
-            if material != 256u {
-                result.voxel = voxel;
-                result.material = material;
-                result.position = position;
-                result.normal = normal;
-                result.status = 1u;
-                return result;
-            }
+            negative = negative_extents(extents);
+            positive = positive_extents(extents);
         }
+        if material != 256u {
+            result.voxel = voxel;
+            result.material = material;
+            result.position = position;
+            result.normal = normal;
+            result.status = 1u;
+            return result;
+        }
+        let advance = advance_box(position, direction, cell, negative, positive, size);
         distance += advance.w;
         position += direction * advance.w;
         normal = advance.xyz;
