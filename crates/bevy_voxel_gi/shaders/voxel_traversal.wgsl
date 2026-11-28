@@ -39,10 +39,10 @@ fn pcg(value: u32) -> u32 {
 fn hash_voxel(voxel: vec3<i32>) -> u32 {
     return pcg(pcg(pcg(bitcast<u32>(voxel.x)) ^ bitcast<u32>(voxel.y)) ^ bitcast<u32>(voxel.z));
 }
-// The directory is keyed by page (`gpu_scene.rs`). A uniform page's word is
-// its header (5 air, 6 solid); a mixed page's is tagged MIXED and points at
-// its eight regions' consecutive headers (1-3), so a region is that plus its
-// slot (`page_slot`).
+// The directory is keyed by page (`gpu_scene.rs`). A solid page's word is its
+// one header (laid out like a solid region's); any other page's is tagged
+// MIXED and points at its eight regions' consecutive headers, so a region is
+// that plus its slot (`page_slot`). Headers are regions' types 1-3 either way.
 const MIXED: u32 = 0x40000000u;
 fn page_slot(region: vec3<i32>) -> u32 {
     let local = vec3<u32>(region & vec3<i32>(1));
@@ -68,10 +68,7 @@ fn page_region(word: u32, region: vec3<i32>) -> u32 {
     if (word & MIXED) != 0u { return (word & ~MIXED) + page_slot(region); }
     return word;
 }
-// Empty headers: an empty region (1) or an air page (5).
-fn header_empty(metadata: vec4<u32>) -> bool {
-    return metadata.x == 1u || metadata.x == 5u;
-}
+
 fn in_bounds(region: vec3<i32>) -> bool {
     return all(region >= params.minimum.xyz) && all(region <= params.maximum.xyz);
 }
@@ -89,7 +86,7 @@ fn voxel_cell(voxel: vec3<i32>) -> vec2<u32> {
     if index == 0xffffffffu { return vec2(256u, 0u); }
     let metadata = regions[index];
     let stride = (metadata.w >> 28u) & 7u;
-    if header_empty(metadata) { return vec2(256u, stride); }
+    if metadata.x == 1u { return vec2(256u, stride); }
     if metadata.x != 3u { return vec2(metadata.y, stride); }
     let local = vec3<u32>(voxel & vec3<i32>(15));
     let brick = local / 4u;
@@ -145,7 +142,7 @@ fn geometry_ahead(start: vec3<f32>, direction: vec3<f32>, max_distance: f32) -> 
         let region = vec3<i32>(floor(position / 16.0));
         if remaining < 0.0 || !in_bounds(region) { return false; }
         let index = lookup_cell(region);
-        if index != 0xffffffffu && !header_empty(regions[index]) { return true; }
+        if index != 0xffffffffu && regions[index].x != 1u { return true; }
         let travel = advance_box(position, direction, region, vec3(0), vec3(0), 16.0).w;
         position += direction * travel;
         remaining -= travel;
@@ -182,9 +179,6 @@ fn trace_domain_limited(origin: vec3<f32>, direction: vec3<f32>, max_distance: f
     var distance = max(near, 0.0) + 0.001;
     var position = origin + direction * distance;
     var last_region = vec3<i32>(0x7fffffff);
-    // The directory word of `last_region`'s page: its other regions need no
-    // lookup.
-    var page_word = 0u;
     var metadata = vec4<u32>(0u);
     for (var step = 0u; step < max_steps; step += 1u) {
         if distance > max_distance { return result; }
@@ -206,39 +200,32 @@ fn trace_domain_limited(origin: vec3<f32>, direction: vec3<f32>, max_distance: f
             return result;
         }
         if any(last_region != region) {
-            if any((region >> vec3<u32>(1u)) != (last_region >> vec3<u32>(1u))) {
-                let index = lookup_page(region >> vec3<u32>(1u));
-                if index == 0xffffffffu {
-                    if visible_geometry {
-                        if !gap_crossed {
-                            gap_crossed = true;
-                            gap_region = region;
-                        }
-                        let advance = advance_box(position, direction, region, vec3(0), vec3(0), 16.0);
-                        distance += advance.w;
-                        position += direction * advance.w;
-                        normal = advance.xyz;
-                        continue;
+            // One lookup per region entered, page then slot; caching the
+            // page's directory word between regions measured no faster.
+            let index = lookup_cell(region);
+            if index == 0xffffffffu {
+                if visible_geometry {
+                    if !gap_crossed {
+                        gap_crossed = true;
+                        gap_region = region;
                     }
-                    result.status = select(0u, 2u, geometry_ahead(position, direction, max_distance - distance));
-                    result.material = UNDECLARED;
-                    result.voxel = region;
-                    return result;
+                    let advance = advance_box(position, direction, region, vec3(0), vec3(0), 16.0);
+                    distance += advance.w;
+                    position += direction * advance.w;
+                    normal = advance.xyz;
+                    continue;
                 }
-                page_word = index;
+                result.status = select(0u, 2u, geometry_ahead(position, direction, max_distance - distance));
+                result.material = UNDECLARED;
+                result.voxel = region;
+                return result;
             }
-            metadata = regions[page_region(page_word, region)];
+            metadata = regions[index];
             last_region = region;
         }
         var advance = vec4(0.0);
-        if header_empty(metadata) {
-            // An air page keeps each of its regions' skip boxes in `cells`.
-            var box = metadata.zw;
-            if metadata.x == 5u {
-                let at = metadata.y + 2u * page_slot(region);
-                box = vec2(cells[at], cells[at + 1u]);
-            }
-            advance = advance_box(position, direction, region, unpack_bytes(box.x), unpack_bytes(box.y), 16.0);
+        if metadata.x == 1u {
+            advance = advance_box(position, direction, region, unpack_bytes(metadata.z), unpack_bytes(metadata.w), 16.0);
         } else {
             var material = metadata.y;
             if metadata.x == 3u {

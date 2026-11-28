@@ -393,3 +393,163 @@ fn bench(@builtin(global_invocation_id) id: vec3<u32>) {{
         );
     }
 }
+
+/// Point-lookup cost (`voxel_cell`), as the material does per pixel, on the
+/// same terrain-like scene: voxels just above, at and below the ground.
+#[test]
+#[ignore = "lookup microbenchmark"]
+fn bench_point_lookups_on_terrain() {
+    let mut gpu = super::tests::native_tracer();
+    let height = |x: i32, z: i32| {
+        20 + (12.0 * (x as f32 / 37.0).sin() + 10.0 * (z as f32 / 53.0).cos()) as i32
+    };
+    let mut pages = Vec::new();
+    let side: i32 = std::env::var("BENCH_PAGES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(12);
+    for pz in 0..side {
+        for px in 0..side {
+            for py in -1..6 {
+                let mut values = vec![AIR; volume_len(PAGE_SIZE)];
+                for z in 0..32 {
+                    for x in 0..32 {
+                        let top = height(px * 32 + x, pz * 32 + z);
+                        for y in 0..32 {
+                            if py * 32 + y < top {
+                                values[linear_index(
+                                    UVec3::new(x as u32, y as u32, z as u32),
+                                    PAGE_SIZE,
+                                )] = 2;
+                            }
+                        }
+                    }
+                }
+                pages.push((IVec3::new(px, py, pz), values));
+            }
+        }
+    }
+    let scene = Arc::new(TransportScene::with_page_delta(&default(), pages, &[]));
+    gpu.synchronize_geometry(&scene).unwrap();
+    let geometry = gpu.geometry_display().unwrap();
+    let device = &gpu.context.device;
+    let queue = &gpu.context.queue;
+    let source = include_traversal(
+        r#"
+struct Params { counts: vec4<u32>, minimum: vec4<i32>, maximum: vec4<i32> }
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read> directory: array<vec4<i32>>;
+@group(0) @binding(2) var<storage, read> regions: array<vec4<u32>>;
+@group(0) @binding(3) var<storage, read> cells: array<u32>;
+@group(0) @binding(4) var<storage, read_write> output: array<atomic<u32>>;
+// #include voxel_traversal.wgsl
+fn ground(x: f32, z: f32) -> f32 {
+    return 20.0 + floor(12.0 * sin(x / 37.0) + 10.0 * cos(z / 53.0));
+}
+@compute @workgroup_size(64)
+fn bench(@builtin(global_invocation_id) id: vec3<u32>) {
+    let i = id.x;
+    // Neighbouring invocations look up neighbouring voxels, as pixels do.
+    let span = f32((params.maximum.x - params.minimum.x + 1) * 16) - 32.0;
+    let x = 16 + i32(f32((i % 2048u) / 6u) / 341.0 * span);
+    let z = 16 + i32(f32((i / 2048u) % 340u) / 340.0 * span);
+    let y = i32(ground(f32(x), f32(z))) - 2 + i32(i % 6u);
+    var sum = 0u;
+    for (var k = 0; k < 6; k++) {
+        let cell = voxel_cell(vec3(x + k, y, z));
+        sum += cell.x + u32(voxel_stride(vec3(x, y + k, z)));
+    }
+    atomicAdd(&output[sum & 3u], 1u);
+}
+"#,
+    );
+    let module = device.create_and_validate_shader_module(ShaderModuleDescriptor {
+        label: Some("lookup bench"),
+        source: ShaderSource::Wgsl(Cow::Owned(source)),
+    });
+    let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some("lookup bench"),
+        layout: None,
+        module: &module,
+        entry_point: Some("bench"),
+        compilation_options: default(),
+        cache: None,
+    });
+    let mut params = UploadBuffer::new(
+        device,
+        "bench params",
+        BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+    );
+    let mut bytes = Vec::new();
+    for word in geometry
+        .1
+        .counts
+        .to_array()
+        .into_iter()
+        .chain(geometry.1.minimum.to_array().map(|x| x as u32))
+        .chain(geometry.1.maximum.to_array().map(|x| x as u32))
+    {
+        bytes.extend(word.to_le_bytes());
+    }
+    params.upload(device, queue, &bytes).unwrap();
+    let mut output = UploadBuffer::new(
+        device,
+        "bench output",
+        BufferUsages::STORAGE | BufferUsages::COPY_SRC | BufferUsages::COPY_DST,
+    );
+    output.ensure(device, 16).unwrap();
+    let group = device.create_bind_group(
+        "lookup bench",
+        &pipeline.get_bind_group_layout(0).into(),
+        &[
+            BindGroupEntry {
+                binding: 0,
+                resource: params.buffer.as_entire_binding(),
+            },
+            BindGroupEntry {
+                binding: 1,
+                resource: geometry.0[0].as_entire_binding(),
+            },
+            BindGroupEntry {
+                binding: 2,
+                resource: geometry.0[1].as_entire_binding(),
+            },
+            BindGroupEntry {
+                binding: 3,
+                resource: geometry.0[2].as_entire_binding(),
+            },
+            BindGroupEntry {
+                binding: 4,
+                resource: output.buffer.as_entire_binding(),
+            },
+        ],
+    );
+    let invocations = 2048u32 * 340 * 6;
+    let mut best = f64::MAX;
+    for round in 0..9 {
+        let mut encoder = device.create_command_encoder(&default());
+        {
+            let mut pass = encoder.begin_compute_pass(&default());
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(0, &*group, &[]);
+            pass.dispatch_workgroups(invocations / 64, 1, 1);
+        }
+        let started = std::time::Instant::now();
+        let submission = queue.submit([encoder.finish()]);
+        device
+            .poll(wgpu::PollType::Wait {
+                submission_index: Some(submission),
+                timeout: Some(Duration::from_secs(10)),
+            })
+            .unwrap();
+        if round >= 3 {
+            best = best.min(started.elapsed().as_secs_f64() * 1000.0);
+        }
+    }
+    let words = super::maintenance_tests::read_words(&gpu.context, &output.buffer, 16);
+    eprintln!(
+        "LOOKUP invocations={invocations} lookups={} best_ms={best:.3} sums={:?}",
+        invocations * 12,
+        &words[..4]
+    );
+}
