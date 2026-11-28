@@ -182,15 +182,9 @@ fn trace_domain_limited(origin: vec3<f32>, direction: vec3<f32>, max_distance: f
     var distance = max(near, 0.0) + 0.001;
     var position = origin + direction * distance;
     var last_region = vec3<i32>(0x7fffffff);
-    // The page the ray is in and its header: moving between its regions
-    // needs no lookup.
-    var last_page = vec3<i32>(0x7fffffff);
+    // The directory word of `last_region`'s page: its other regions need no
+    // lookup.
     var page_word = 0u;
-    // The skip box of the current region when empty (negative, positive
-    // extents): its header's, or for an air page, its own from the page's
-    // boxes in `cells`.
-    var box_negative = 0u;
-    var box_positive = 0u;
     var metadata = vec4<u32>(0u);
     for (var step = 0u; step < max_steps; step += 1u) {
         if distance > max_distance { return result; }
@@ -212,11 +206,9 @@ fn trace_domain_limited(origin: vec3<f32>, direction: vec3<f32>, max_distance: f
             return result;
         }
         if any(last_region != region) {
-            let page = region >> vec3<u32>(1u);
-            if any(page != last_page) {
-                let index = lookup_page(page);
+            if any((region >> vec3<u32>(1u)) != (last_region >> vec3<u32>(1u))) {
+                let index = lookup_page(region >> vec3<u32>(1u));
                 if index == 0xffffffffu {
-                    last_page = vec3<i32>(0x7fffffff);
                     if visible_geometry {
                         if !gap_crossed {
                             gap_crossed = true;
@@ -234,22 +226,19 @@ fn trace_domain_limited(origin: vec3<f32>, direction: vec3<f32>, max_distance: f
                     return result;
                 }
                 page_word = index;
-                last_page = page;
             }
-            last_region = region;
-            let slot = page_slot(region);
             metadata = regions[page_region(page_word, region)];
-            box_negative = metadata.z;
-            box_positive = metadata.w;
-            // An air page keeps each of its regions' skip boxes in `cells`.
-            if metadata.x == 5u {
-                box_negative = cells[metadata.y + 2u * slot];
-                box_positive = cells[metadata.y + 2u * slot + 1u];
-            }
+            last_region = region;
         }
         var advance = vec4(0.0);
         if header_empty(metadata) {
-            advance = advance_box(position, direction, region, unpack_bytes(box_negative), unpack_bytes(box_positive), 16.0);
+            // An air page keeps each of its regions' skip boxes in `cells`.
+            var box = metadata.zw;
+            if metadata.x == 5u {
+                let at = metadata.y + 2u * page_slot(region);
+                box = vec2(cells[at], cells[at + 1u]);
+            }
+            advance = advance_box(position, direction, region, unpack_bytes(box.x), unpack_bytes(box.y), 16.0);
         } else {
             var material = metadata.y;
             if metadata.x == 3u {
