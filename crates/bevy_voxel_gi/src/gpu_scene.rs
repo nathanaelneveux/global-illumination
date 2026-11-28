@@ -3,10 +3,12 @@
 //!
 //! Two levels: the directory is keyed by page (32³). A page solid throughout
 //! (one material) is one header, laid out like a solid region's (type 2).
-//! Every other page's entry is tagged `MIXED` and points at its eight
-//! regions' headers (types 1-3), consecutive in `PAGE_REGIONS` order, so a
-//! region is the entry plus its slot: one hash lookup per page and no
-//! indirection within it (`lookup_cell` in voxel_traversal.wgsl). Air pages
+//! Every other page points at its eight regions' headers (types 1-3),
+//! consecutive in `PAGE_REGIONS` order. Each entry is a node word,
+//! `(first header << 3) | child mask` (0 solid, 7 mixed), so a region's
+//! header is `(word >> 3) + (slot & word)` either way: one hash lookup per
+//! page, no indirection or case within it (`page_region` in
+//! voxel_traversal.wgsl). Air pages
 //! keep their eight headers: each holds its region's skip box, and traversal
 //! then reads headers exactly as with regions alone. A coarser level can be
 //! added the same way if measurement shows it is worth it.
@@ -61,9 +63,9 @@ struct PageAllocation {
     mixed: bool,
 }
 
-/// Directory word w of a mixed page carries this bit (`MIXED` in
-/// voxel_traversal.wgsl); header indices stay below it.
-const MIXED_TAG: i32 = 1 << 30;
+/// A node word's child mask: its low three bits (`page_region` in
+/// voxel_traversal.wgsl). Header indices stay below 2^28.
+const CHILDREN: usize = 7;
 
 /// A region's slot in its page: its offset in `PAGE_REGIONS` order.
 fn page_slot(region: IVec3) -> usize {
@@ -72,9 +74,10 @@ fn page_slot(region: IVec3) -> usize {
 }
 
 impl PageAllocation {
-    /// Its directory word: the header index, tagged when mixed.
+    /// Its directory word: the first header and the child mask.
     fn directory_word(&self) -> usize {
-        self.header | if self.mixed { MIXED_TAG as usize } else { 0 }
+        debug_assert!(self.header < 1 << 28);
+        self.header << 3 | if self.mixed { CHILDREN } else { 0 }
     }
 }
 
@@ -772,10 +775,8 @@ mod tests {
                 return None;
             }
             if entry.xyz() == page {
-                if entry.w & MIXED_TAG != 0 {
-                    return Some((entry.w & !MIXED_TAG) as usize + page_slot(region));
-                }
-                return Some(entry.w as usize);
+                let word = entry.w as usize;
+                return Some((word >> 3) + (page_slot(region) & word));
             }
             slot = (slot + 1) & mask;
         }

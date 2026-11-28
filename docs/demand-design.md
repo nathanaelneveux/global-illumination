@@ -303,5 +303,27 @@ and temporary files on the external disk, raw kernel traces removed),
 | region-only, memo | 6.46-6.48 ms | 12.84-12.88 ms | 12.65 MB |
 | page directory, memo | 6.55-6.66 ms | 12.96-13.06 ms | 8.52 MB |
 
-The page directory still costs 0.1-0.2 ms over region-only with the memo:
-the one remaining lookup per fragment goes through two levels.
+Three interleaved rounds (2026-11-28) put the remaining gap at **+0.02 to
++0.07 ms main pass** (6.445-6.477 region-only against 6.463-6.545 pages);
+frame p50 is indistinguishable (12.97-13.06 ms both). Two rounds had read
+as 0.1-0.2 ms. It is not two levels: both builds make the same dependent
+reads (hash probe, entry, header, payload). Bisected:
+- **The lookup's arithmetic, in the material.** The page build's lookup
+  arithmetic added to region-only (on region words, so results are
+  unchanged) costs it +0.06-0.08 ms: the whole gap. The page data layout
+  costs nothing.
+- **Not recovered by removing it.** Directory words as uniform nodes,
+  `(first header << 3) | child mask` with mask 0 for a solid page and 7 for
+  a mixed one, replace the tag test and `select` and the second miss test;
+  every level can descend the same way, and a coarser one would reuse it.
+  Kept, at the same speed (6.527-6.551 ms). Keeping the page's node in the
+  traversal loop between its regions, as the loop keeps a region's header:
+  no faster (6.538-6.548), not kept. Tracing far-tier and corner sun rays
+  through one call instead of two: both builds +0.2 ms, not kept.
+- **No spills.** Instruments records compiler spills for GI's compute
+  kernels (the page build no more than region-only), none for the main
+  pass. Counters and the shader profiler need a counter set configured in
+  Instruments; per-line cost needs Xcode's GPU capture.
+
+What remains (~0.9% of the main pass) looks like Metal's code generation
+for the material rather than work that source can remove.

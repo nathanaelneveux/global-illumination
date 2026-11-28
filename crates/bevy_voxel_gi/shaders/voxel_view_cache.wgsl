@@ -138,7 +138,7 @@ fn add_prior(sum: FacePrior, donor: FacePrior, weight: f32) -> FacePrior {
 
 fn prior_air(voxel: vec3<i32>) -> bool {
     let region = vec3<i32>(floor(vec3<f32>(voxel) / 16.0));
-    return in_bounds(region) && lookup_cell(region) != 0xffffffffu && voxel_material(voxel) == 256u;
+    return in_bounds(region) && region_word(region) != MISSING && voxel_material(voxel) == 256u;
 }
 
 fn bootstrap_face(receiver: ViewReceiver, pending: bool) -> FacePrior {
