@@ -280,3 +280,28 @@ Now, in interleaved pairs against the region-only build (full window):
 Single runs: torus 3.27 -> 0.97 MB, cavern 4.83 -> 2.56, caves 13.91 ->
 11.77. GI's view tracing accounts for 0.1-0.2 ms of terrain's cost; the rest
 is outside GI's view passes and not yet attributed.
+
+## Profiling the page directory (2026-11-27)
+
+Metal System Trace (the engine's `docs/render-profiling.md` process; traces
+and temporary files on the external disk, raw kernel traces removed),
+`terrain-gi` full window, 1440p, per frame:
+- **Not traversal or lookups.** Microbenchmarks with identical results on
+  both builds: a million rays through a terrain-like scene (4.09-4.11 ms),
+  50 million point lookups at the window's scale (4.95-5.00 ms). A fresh
+  region-only binary matches the old one, and GI's compute matches too.
+- **The material's per-pixel lookups.** Ablating pieces of the material in
+  both builds: without its point lookups the gap closes (+0.288 to +0.007
+  ms main pass); without its sun rays it does not (+0.106 ms).
+- **One lookup per fragment.** Indirect light, sunlight and emission each
+  looked up the same voxel (eight lookups). Remembering it per fragment
+  makes the main pass 0.75-0.8 ms cheaper on both builds:
+
+| Build | Main pass | Frame p50 | GI packed geometry |
+|---|---|---|---|
+| region-only, before | 7.23-7.29 ms | 13.62 ms | 12.65 MB |
+| region-only, memo | 6.46-6.48 ms | 12.84-12.88 ms | 12.65 MB |
+| page directory, memo | 6.55-6.66 ms | 12.96-13.06 ms | 8.52 MB |
+
+The page directory still costs 0.1-0.2 ms over region-only with the memo:
+the one remaining lookup per fragment goes through two levels.
