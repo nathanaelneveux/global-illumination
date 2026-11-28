@@ -310,7 +310,7 @@ dependent reads (hash probe, entry, header, payload).
 
 ## The traversal loop's shape (2026-11-28)
 
-The gap was never the cost of a level. Measured per encoder (a main pass
+The loop's shape costs far more than the level does. Measured per encoder (a main pass
 the GPU splits into several intervals counts once; `mainpass.py` beside
 the traces), one shader repeats within 0.005 ms, with an occasional launch
 about 0.1 ms slower in the main pass alone; variants of the material alone
@@ -355,6 +355,14 @@ window, 1440p, M4, three interleaved rounds:
 | region-only, memo | 6.48 ms | 3.70 ms | 13.03-13.05 ms |
 | pages, node words | 6.53 ms | 3.70 ms | 13.05-13.16 ms |
 | pages, one-step loop | 6.19 ms | 3.46-3.48 ms | 12.51 ms |
+| region-only, one-step loop | 6.13 ms | 3.59 ms | 12.38-12.43 ms |
+
+The same loop in the region-only build (three interleaved rounds against
+pages at 6.187-6.190 ms, frame p50 12.49-12.53) shows **the page level does
+cost 0.06 ms of main pass, about 0.1 ms of frame p50**, steadily under both
+loop shapes, as the page lookup's arithmetic alone cost region-only (+0.07).
+Far view GI is the same for both (265 ms/s). That buys 4.1 MB of GPU
+geometry (12.65 to 8.52 MB on this scene).
 
 Not explained: why removing the material's unused gap bookkeeping, or a
 single loop exit, costs 0.1 ms. Instruments records compiler spills only
