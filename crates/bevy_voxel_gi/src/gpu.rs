@@ -1537,15 +1537,14 @@ pub(super) mod tests {
 
     #[test]
     #[ignore = "requires a native compute adapter"]
-    fn rays_cross_and_hit_pages_packed_one_entry_each() {
+    fn rays_cross_declared_air_and_hit_beyond() {
         use super::super::{
             naadf::volume_len,
             world::{AIR, PAGE_SIZE},
         };
         // A column at negative coordinates: a solid floor page, four air
-        // pages, a solid ceiling page, one directory entry each (the solid
-        // pages one header). Rays from the floor cross the air and hit the
-        // ceiling: nothing inside the column is undeclared.
+        // pages, a solid ceiling page. Rays from the floor cross the air and
+        // hit the ceiling: nothing inside the column is undeclared.
         let at = IVec3::new(-7, -3, -12);
         let pages = (0..6)
             .map(|y| {
@@ -1569,11 +1568,6 @@ pub(super) mod tests {
             &Arc::new(EmissionDistribution::default()),
         )
         .unwrap();
-        assert_eq!(
-            gpu.packed.entry_counts(),
-            (32, 6),
-            "six page entries: two solid pages, four air pages of eight regions"
-        );
         let words = super::maintenance_tests::read_words(
             &gpu.context,
             &gpu.demand_tally.buffer,

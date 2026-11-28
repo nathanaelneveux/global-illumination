@@ -369,3 +369,28 @@ single loop exit, costs 0.1 ms. Instruments records compiler spills only
 for GI's compute kernels and none for the main pass; its counters and
 shader profiler need a counter set configured in the app, and Apple's
 offline `metal` compiler is a separate download that is not installed.
+
+## Back to regions (2026-11-28)
+
+The user chose speed over 4.1 MB: the directory is keyed by region again
+(as at 021d9b6), keeping the per-fragment lookup memo and the one-step
+loop. Main pass 6.129-6.131 ms on `terrain-gi` (matching the scratch port),
+against 6.19 with pages; frame p50 about 0.1 ms lower.
+
+Why the page level cost speed, and what a coarser level would need:
+- It added work to every lookup and removed no steps. A ray still enters
+  every region (an air page kept its eight region headers and their skip
+  boxes), and the region skip boxes already span up to 255 regions each
+  way, so empty space was crossed in the same jumps with or without pages.
+  A solid page ends the ray there either way. A coarser level built the
+  same way would add its arithmetic to every lookup again.
+- A level pays for speed only if it removes steps or lookups. Skip boxes
+  already give most of that in empty space; near surfaces, rays enter
+  regions one at a time whatever groups them.
+- A level for memory can stay off the hot path: keep the region-keyed
+  lookup as it is and consult a coarser uniform entry only when the region
+  is not found, inside the miss branch the loop already has. Rays then pay
+  only on entering collapsed space (where a solid one ends them anyway) and
+  at real gaps (a second probe). Untested; the loop's shape is sensitive to
+  any branch (above), so it needs the same measurement. Not worth building
+  while GI's geometry is a few MB.

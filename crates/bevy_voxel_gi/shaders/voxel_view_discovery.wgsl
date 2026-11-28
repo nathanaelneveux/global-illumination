@@ -112,7 +112,7 @@ const DISCOVERY_ROUNDS: u32 = 8u;
 
 fn region_loaded(voxel: vec3<i32>) -> bool {
     let region = vec3<i32>(floor(vec3<f32>(voxel) / 16.0));
-    return in_bounds(region) && region_word(region) != MISSING;
+    return in_bounds(region) && lookup_region(region) != 0xffffffffu;
 }
 fn traced_receiver(position: vec3<f32>, footprint: f32, fallback: ViewReceiver) -> ViewReceiver {
     let direction = normalize(position - view.camera.xyz);

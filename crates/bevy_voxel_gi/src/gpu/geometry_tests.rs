@@ -208,8 +208,7 @@ fn geometry_bounds_detach_but_ordinary_edits_reuse_allocations() {
     assert_eq!(shared_visibility(&gpu.context, &held), 1);
     assert_eq!(shared_visibility(&gpu.context, &current), 0);
 
-    // Uniform material replacement changes the page's one header, not the
-    // directory or bounds.
+    // Uniform material replacement changes headers, not directory or bounds.
     let edited = Arc::new(TransportScene::with_page_delta(
         &moved,
         vec![(IVec3::new(2, 0, 0), vec![3; solid.len()])],
@@ -221,11 +220,11 @@ fn geometry_bounds_detach_but_ordinary_edits_reuse_allocations() {
     for i in 0..3 {
         assert_eq!(current.0[i].id(), changed.0[i].id());
     }
-    assert_eq!(gpu.uploaded_geometry_bytes - uploaded, 16);
+    assert_eq!(gpu.uploaded_geometry_bytes - uploaded, 8 * 16);
     gpu.synchronize_geometry(&edited).unwrap();
     assert_eq!(
         gpu.uploaded_geometry_bytes - uploaded,
-        16,
+        8 * 16,
         "unchanged scenes do not upload"
     );
 }

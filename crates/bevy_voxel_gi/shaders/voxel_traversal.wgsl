@@ -39,36 +39,16 @@ fn pcg(value: u32) -> u32 {
 fn hash_voxel(voxel: vec3<i32>) -> u32 {
     return pcg(pcg(pcg(bitcast<u32>(voxel.x)) ^ bitcast<u32>(voxel.y)) ^ bitcast<u32>(voxel.z));
 }
-// The directory is keyed by page (`gpu_scene.rs`). Every word is a node:
-// `(first header << 3) | child mask`. A solid page's mask is 0, so its one
-// header (laid out like a solid region's) covers all its regions; any other
-// page's is 7, over its eight regions' consecutive headers. A region's header
-// is then `page_region`, the same arithmetic for both, after one miss test on
-// the word. Headers are regions' types 1-3 either way.
-const MISSING: u32 = 0xffffffffu;
-fn page_slot(region: vec3<i32>) -> u32 {
-    let local = vec3<u32>(region & vec3<i32>(1));
-    return local.x + 2u * local.y + 4u * local.z;
-}
-fn lookup_page(page: vec3<i32>) -> u32 {
-    var slot = hash_voxel(page) & params.counts.z;
+fn lookup_region(coordinate: vec3<i32>) -> u32 {
+    var slot = hash_voxel(coordinate) & params.counts.z;
     for (var attempt = 0u; attempt < 32u; attempt += 1u) {
         let entry = directory[slot];
         if entry.w == -1 { return 0xffffffffu; }
-        if all(entry.xyz == page) { return u32(entry.w); }
+        if all(entry.xyz == coordinate) { return u32(entry.w); }
         slot = (slot + 1u) & params.counts.z;
     }
     return 0xffffffffu;
 }
-// The word of the page holding a region, or MISSING.
-fn region_word(region: vec3<i32>) -> u32 {
-    return lookup_page(region >> vec3<u32>(1u));
-}
-// The header covering a region of a present page: its own or its page's.
-fn page_region(node: u32, region: vec3<i32>) -> u32 {
-    return (node >> 3u) + (page_slot(region) & node);
-}
-
 fn in_bounds(region: vec3<i32>) -> bool {
     return all(region >= params.minimum.xyz) && all(region <= params.maximum.xyz);
 }
@@ -82,9 +62,9 @@ fn voxel_material(voxel: vec3<i32>) -> u32 {
 fn voxel_cell(voxel: vec3<i32>) -> vec2<u32> {
     let region = vec3<i32>(floor(vec3<f32>(voxel) / 16.0));
     if !in_bounds(region) { return vec2(256u, 0u); }
-    let node = region_word(region);
-    if node == MISSING { return vec2(256u, 0u); }
-    let metadata = regions[page_region(node, region)];
+    let index = lookup_region(region);
+    if index == 0xffffffffu { return vec2(256u, 0u); }
+    let metadata = regions[index];
     let stride = (metadata.w >> 28u) & 7u;
     if metadata.x == 1u { return vec2(256u, stride); }
     if metadata.x != 3u { return vec2(metadata.y, stride); }
@@ -104,9 +84,9 @@ fn voxel_cell(voxel: vec3<i32>) -> vec2<u32> {
 fn voxel_stride(voxel: vec3<i32>) -> i32 {
     let region = vec3<i32>(floor(vec3<f32>(voxel) / 16.0));
     if !in_bounds(region) { return 1; }
-    let node = region_word(region);
-    if node == MISSING { return 1; }
-    return 1 << ((regions[page_region(node, region)].w >> 28u) & 7u);
+    let index = lookup_region(region);
+    if index == 0xffffffffu { return 1; }
+    return 1 << ((regions[index].w >> 28u) & 7u);
 }
 fn unpack_bytes(value: u32) -> vec3<i32> {
     return vec3<i32>(i32(value & 255u), i32((value >> 8u) & 255u), i32((value >> 16u) & 255u));
@@ -141,8 +121,8 @@ fn geometry_ahead(start: vec3<f32>, direction: vec3<f32>, max_distance: f32) -> 
     for (var step = 0u; step < 2048u; step += 1u) {
         let region = vec3<i32>(floor(position / 16.0));
         if remaining < 0.0 || !in_bounds(region) { return false; }
-        let node = region_word(region);
-        if node != MISSING && regions[page_region(node, region)].x != 1u { return true; }
+        let index = lookup_region(region);
+        if index != 0xffffffffu && regions[index].x != 1u { return true; }
         let travel = advance_box(position, direction, region, vec3(0), vec3(0), 16.0).w;
         position += direction * travel;
         remaining -= travel;
@@ -212,10 +192,8 @@ fn trace_domain_limited(origin: vec3<f32>, direction: vec3<f32>, max_distance: f
         // Each level only chooses the box to skip (its cell, extents and
         // size) or the material hit; one step below advances the ray.
         if any(last_region != region) {
-            // One lookup per region entered, page then slot; keeping the
-            // page's node between its regions measured no faster.
-            let node = region_word(region);
-            if node == MISSING {
+            let index = lookup_region(region);
+            if index == 0xffffffffu {
                 if !visible_geometry {
                     result.status = select(0u, 2u, geometry_ahead(position, direction, max_distance - distance));
                     result.material = UNDECLARED;
@@ -229,7 +207,7 @@ fn trace_domain_limited(origin: vec3<f32>, direction: vec3<f32>, max_distance: f
                 // Crossed as air: an empty region with a bare box.
                 metadata = vec4<u32>(1u, 0u, 0u, 0u);
             } else {
-                metadata = regions[page_region(node, region)];
+                metadata = regions[index];
             }
             last_region = region;
         }
