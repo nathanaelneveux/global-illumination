@@ -64,9 +64,10 @@ fn lookup_cell(region: vec3<i32>) -> u32 {
     if word == 0xffffffffu { return word; }
     return page_region(word, region);
 }
+// Branch-free: a fragment shader's neighbouring pixels may straddle a solid
+// page and a mixed one.
 fn page_region(word: u32, region: vec3<i32>) -> u32 {
-    if (word & MIXED) != 0u { return (word & ~MIXED) + page_slot(region); }
-    return word;
+    return (word & ~MIXED) + select(0u, page_slot(region), (word & MIXED) != 0u);
 }
 
 fn in_bounds(region: vec3<i32>) -> bool {
