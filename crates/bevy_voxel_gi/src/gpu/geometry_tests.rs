@@ -552,3 +552,103 @@ fn bench(@builtin(global_invocation_id) id: vec3<u32>) {
         &words[..4]
     );
 }
+
+/// What tallying demand costs the path tracer: the same paths over a
+/// terrain-like scene (12 by 12 pages declared, so rays that leave sideways
+/// or upward end undeclared and are tallied), with and without a host
+/// holding `VoxelGiDemand`. Prints the fastest of 15 batches each,
+/// interleaved, timed from submission to readback (both arms upload and
+/// read back the same). A profiling aid, not a regression.
+#[test]
+#[ignore = "path demand microbenchmark"]
+fn bench_path_demand_on_terrain() {
+    use crate::sources::DirectionalTransportLight;
+    let mut gpu = super::tests::native_tracer();
+    let height = |x: i32, z: i32| {
+        20 + (12.0 * (x as f32 / 37.0).sin() + 10.0 * (z as f32 / 53.0).cos()) as i32
+    };
+    let mut pages = Vec::new();
+    for pz in 0..12 {
+        for px in 0..12 {
+            for py in -1..6 {
+                let mut values = vec![AIR; volume_len(PAGE_SIZE)];
+                for z in 0..32 {
+                    for x in 0..32 {
+                        let top = height(px * 32 + x, pz * 32 + z);
+                        for y in 0..32 {
+                            if py * 32 + y < top {
+                                values[linear_index(
+                                    UVec3::new(x as u32, y as u32, z as u32),
+                                    PAGE_SIZE,
+                                )] = 2;
+                            }
+                        }
+                    }
+                }
+                pages.push((IVec3::new(px, py, pz), values));
+            }
+        }
+    }
+    let scene = Arc::new(TransportScene::with_page_delta(&default(), pages, &[]));
+    let sources = TransportSources {
+        directional: vec![DirectionalTransportLight {
+            direction: Vec3::new(0.4, 0.8, 0.3).normalize(),
+            radiance: Vec3::ONE,
+            custom_visible: Vec3::ZERO,
+        }],
+        ..default()
+    };
+    let materials = VoxelGiMaterials::default();
+    let emitters = Arc::new(crate::emission::EmissionDistribution::default());
+    // Ground voxels across the whole terrain, lit on their top face.
+    let probes: Vec<_> = (0..4096)
+        .map(|i| {
+            let x = 8 + (i % 64) * 6;
+            let z = 8 + (i / 64) * 6;
+            SurfaceProbe::new(IVec3::new(x, height(x, z) - 1, z), 1 << 2)
+        })
+        .collect();
+    let mut fastest = [f32::INFINITY; 2];
+    for round in 0..16 {
+        for demand in [false, true] {
+            let mut work = TraceWork::from_probes(&probes);
+            work.demand = demand;
+            let started = std::time::Instant::now();
+            gpu.trace_compact(
+                scene.clone(),
+                &sources,
+                &materials,
+                &mut work,
+                256,
+                &emitters,
+            )
+            .unwrap();
+            let ms = started.elapsed().as_secs_f32() * 1000.0;
+            // The first round warms pipelines and uploads geometry.
+            if round > 0 {
+                fastest[usize::from(demand)] = fastest[usize::from(demand)].min(ms);
+            }
+        }
+    }
+    // The tally is never cleared here (the view passes clear it four times
+    // a second): it holds every page all rounds reached.
+    let words = super::maintenance_tests::read_words(
+        &gpu.context,
+        &gpu.demand_tally.buffer,
+        crate::demand::TALLY_BYTES as u64,
+    );
+    let slots = words[4..].chunks_exact(8).filter(|slot| slot[0] != 0);
+    let weight: u64 = slots.clone().map(|slot| u64::from(slot[1])).sum();
+    println!(
+        "tally: {} pages, {:.0}% of paths ended undeclared, {} overflowed",
+        slots.count(),
+        weight as f64 / (f64::from(words[1]) * 64.0 * 64.0) * 100.0,
+        words[0]
+    );
+    println!(
+        "4096 faces x 256 paths: demand off {:.3} ms, on {:.3} ms ({:+.1}%)",
+        fastest[0],
+        fastest[1],
+        (fastest[1] / fastest[0] - 1.0) * 100.0
+    );
+}

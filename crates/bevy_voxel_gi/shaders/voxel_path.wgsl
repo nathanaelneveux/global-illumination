@@ -17,7 +17,7 @@ struct Params {
     minimum: vec4<i32>, // xyz: scene bounds, w: shared corner task count
     maximum: vec4<i32>, // xyz: scene bounds, w: directional light count
     environment: vec4<f32>,
-    extra: vec4<f32>, // reserved, directional horizon, emitter power/count
+    extra: vec4<f32>, // demand evidence on (1) or off (0), directional horizon, emitter power/count
     transport: vec4<f32>, // shortened diffuse/voxel-emitter reach, reserved
 }
 struct Material {
@@ -68,7 +68,8 @@ const CACHE_MIN_SAMPLES: u32 = 16u;
 // words: key (page mod 2048/1024/1024 plus an occupied bit), path weight,
 // sun weight, then the weighted sum of the rays' directions (x, y, z, as
 // two's-complement 1/64ths), and three reserved. Weights are 1/64ths. The
-// CPU reads and clears it.
+// CPU reads and clears it. Nothing is written while `params.extra.x` is zero
+// (no host holds `VoxelGiDemand`).
 @group(0) @binding(11) var<storage, read_write> demand_tally: array<atomic<u32>>;
 const DEMAND_SLOTS: u32 = 4096u;
 const DEMAND_SCALE: f32 = 64.0;
@@ -77,7 +78,7 @@ const DEMAND_SCALE: f32 = 64.0;
 var<private> demand_weight: f32;
 
 fn note_demand(region: vec3<i32>, weight: f32, channel: u32, direction: vec3<f32>) {
-    if weight <= 0.0 { return; }
+    if weight <= 0.0 || params.extra.x == 0.0 { return; }
     let page = bitcast<vec3<u32>>(region >> vec3<u32>(1u));
     let key = 0x80000000u | (page.x & 2047u) | ((page.y & 1023u) << 11u) | ((page.z & 1023u) << 21u);
     let amount = u32(min(weight, 1024.0) * DEMAND_SCALE + 0.5);
@@ -303,7 +304,7 @@ fn sky_corner_visibility(position: vec3<f32>) -> u32 {
         let visibility = trace_domain(origin, direction, params.extra.y, true).status;
         // Lit through undeclared space: a caster may hide there. One corner
         // evaluation in eight is counted.
-        if bit == 0u && (pcg(bitcast<u32>(position.x) ^ pcg(bitcast<u32>(position.y) ^ pcg(bitcast<u32>(position.z)))) & 7u) == 0u {
+        if bit == 0u && params.extra.x != 0.0 && (pcg(bitcast<u32>(position.x) ^ pcg(bitcast<u32>(position.y) ^ pcg(bitcast<u32>(position.z)))) & 7u) == 0u {
             atomicAdd(&demand_tally[2], 1u);
             if visibility == 0u && gap_crossed { note_demand(gap_region, 1.0, 1u, direction); }
         }
@@ -483,7 +484,7 @@ fn advance_path(initial: PathState, stream: u32, sequence: u32, steps: u32, term
         // Every exit below completes the path. Only a surviving continuation
         // clears this flag, allowing the dispatch boundary to pause it.
         state.done = true;
-        if bounce == 0u && step == 0u && (pcg(stream ^ pcg(sequence)) & 63u) == 0u {
+        if bounce == 0u && step == 0u && params.extra.x != 0.0 && (pcg(stream ^ pcg(sequence)) & 63u) == 0u {
             atomicAdd(&demand_tally[1], 1u);
         }
         demand_weight = luminance(state.throughput.value.rgb);

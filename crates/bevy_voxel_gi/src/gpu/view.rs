@@ -33,6 +33,9 @@ pub(crate) struct ViewTransport(
     pub Arc<Mutex<Vec<ViewChange>>>,
     /// Demand evidence read back by the view passes, for `crate::demand`.
     pub Arc<Mutex<Vec<crate::demand::Evidence>>>,
+    /// A host holds `VoxelGiDemand`: the passes tally evidence and read it
+    /// back. Otherwise they write and read nothing.
+    pub bool,
 );
 
 #[derive(Clone)]

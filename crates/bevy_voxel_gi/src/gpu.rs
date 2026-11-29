@@ -629,6 +629,8 @@ impl GpuTracer {
         emitters: &Arc<EmissionDistribution>,
     ) -> Result<(), String> {
         let mut work = TraceWork::from_probes(probes);
+        // As for a host that holds `VoxelGiDemand`.
+        work.demand = true;
         self.trace_compact(scene, sources, materials, &mut work, samples, emitters)?;
         work.copy_measurements(probes);
         for probe in probes {
@@ -794,7 +796,7 @@ impl GpuTracer {
                 .extend(sources.directional.len() as i32),
             environment: spectrum_vec(sources.environment),
             extra: Vec4::new(
-                0.0,
+                f32::from(work.demand),
                 super::tracer::MAX_PATH_DISTANCE,
                 emitters.total_weight,
                 emitters.faces.len() as f32,
@@ -1475,7 +1477,7 @@ pub(super) mod tests {
             }
             page
         };
-        let tallied = |middle: Option<Vec<u16>>| {
+        let tallied = |middle: Option<Vec<u16>>, demand: bool| {
             let mut gpu = native_tracer();
             let mut pages = vec![
                 (IVec3::ZERO, slab(|y| y < 16)),
@@ -1487,12 +1489,14 @@ pub(super) mod tests {
                 pages,
                 &[],
             ));
-            let mut probes = vec![SurfaceProbe::new(IVec3::new(16, 15, 16), 1 << 2)];
-            gpu.trace(
+            let probes = vec![SurfaceProbe::new(IVec3::new(16, 15, 16), 1 << 2)];
+            let mut work = TraceWork::from_probes(&probes);
+            work.demand = demand;
+            gpu.trace_compact(
                 scene,
                 &TransportSources::default(),
                 &VoxelGiMaterials::default(),
-                &mut probes,
+                &mut work,
                 256,
                 &Arc::new(EmissionDistribution::default()),
             )
@@ -1516,7 +1520,7 @@ pub(super) mod tests {
         // Rays also leave the declared bounds sideways, past the column;
         // the undeclared page between takes the largest share.
         let beside = |page: &IVec3| page.xz() != IVec2::ZERO;
-        let (paths, gap, heading) = tallied(None);
+        let (paths, gap, heading) = tallied(None, true);
         assert!(paths > 0, "paths are counted");
         // Rays from the floor reach it heading up.
         let heading = heading.as_vec3().normalize_or_zero();
@@ -1528,11 +1532,14 @@ pub(super) mod tests {
             gap.keys().all(|page| *page == IVec3::Y || beside(page)),
             "{gap:?}"
         );
-        let (_, air, _) = tallied(Some(vec![AIR; volume_len(PAGE_SIZE)]));
+        let (_, air, _) = tallied(Some(vec![AIR; volume_len(PAGE_SIZE)]), true);
         assert!(
             air.keys().all(beside),
             "declared air is crossed, not tallied: {air:?}"
         );
+        // Without a host holding `VoxelGiDemand`, nothing is written.
+        let (paths, off, _) = tallied(None, false);
+        assert_eq!((paths, off.len()), (0, 0), "{off:?}");
     }
 
     #[test]

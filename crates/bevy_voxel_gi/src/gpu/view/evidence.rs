@@ -75,7 +75,6 @@ impl EvidenceReadback {
 fn decode(bytes: &[u8]) -> Evidence {
     let word = |i: usize| u32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap());
     Evidence {
-        overflow: word(0),
         paths: word(1),
         corners: word(2),
         pages: (0..TALLY_SLOTS)

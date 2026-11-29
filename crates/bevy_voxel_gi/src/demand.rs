@@ -1,5 +1,6 @@
 //! Where GI needs geometry: the undeclared pages its light would use, for
-//! hosts that choose what to load.
+//! hosts that choose what to load. It runs only while a host holds
+//! [`VoxelGiDemand`].
 //!
 //! GI's rays are the evidence. When a strict ray stops at undeclared space
 //! (unknown, or sky assumed because nothing declared lies beyond), the path
@@ -26,37 +27,9 @@ const PATH_SAMPLING: f32 = 64.0;
 /// The share of traced light a page needs to be requested: about 150
 /// sampled paths a second behind it. A leak spread over many pages (light
 /// through a cavern's rock) hides below a higher floor (2e-4 left the
-/// cavern at 0.026 FLIP against its reference, 2e-5 at 0.015).
-const FLOOR: f32 = 2e-5;
-
-/// Diagnostics (experimental): `VOXEL_GI_DEMAND_FLOOR` overrides the floor,
-/// and `VOXEL_GI_DEMAND_TRACE=<file>` appends how the tally's weight spreads
-/// over pages every eight readbacks.
-fn floor() -> f32 {
-    static FLOOR_OVERRIDE: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
-    *FLOOR_OVERRIDE.get_or_init(|| {
-        std::env::var("VOXEL_GI_DEMAND_FLOOR")
-            .ok()
-            .and_then(|value| value.parse().ok())
-            .unwrap_or(FLOOR)
-    })
-}
-fn trace(line: std::fmt::Arguments) {
-    use std::io::Write;
-    static TRACE: std::sync::OnceLock<Option<std::sync::Mutex<std::fs::File>>> =
-        std::sync::OnceLock::new();
-    let file = TRACE.get_or_init(|| {
-        let path = std::env::var_os("VOXEL_GI_DEMAND_TRACE")?;
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path);
-        file.ok().map(std::sync::Mutex::new)
-    });
-    if let Some(file) = file {
-        let _ = writeln!(file.lock().unwrap(), "{line}");
-    }
-}
+/// cavern at 0.026 FLIP against its reference, 2e-5 at 0.015; both measured
+/// on the sum of path and sun shares, which `need` now halves).
+const FLOOR: f32 = 1e-5;
 /// Requests published at most.
 const MAX_REQUESTS: usize = 1024;
 /// What one readback's estimate keeps of the last (about a 1 s half-life at
@@ -64,10 +37,10 @@ const MAX_REQUESTS: usize = 1024;
 const DECAY: f32 = 0.84;
 
 /// One readback of the GPU tally: header counters and occupied slots (key,
-/// path weight, sun weight).
+/// path weight, sun weight). Tallies that found no slot (header word 0) are
+/// left out.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Evidence {
-    pub overflow: u32,
     pub paths: u32,
     pub corners: u32,
     /// Key, path weight, sun weight, weighted direction sum.
@@ -110,10 +83,6 @@ pub(crate) struct Estimate {
     /// Decayed counted paths and sun corners.
     paths: f32,
     corners: f32,
-    /// Tallies that found no slot, decayed (diagnostics).
-    overflow: f32,
-    /// Rankings so far, for `VOXEL_GI_DEMAND_TRACE`.
-    traces: u64,
 }
 
 impl Estimate {
@@ -125,7 +94,6 @@ impl Estimate {
         }
         self.paths = self.paths * DECAY + evidence.paths as f32;
         self.corners = self.corners * DECAY + evidence.corners as f32;
-        self.overflow = self.overflow * DECAY + evidence.overflow as f32;
         for &(key, path, sun, heading) in &evidence.pages {
             let value = self.pages.entry(unwrap_key(key, near)).or_default();
             value.path += path as f32;
@@ -135,71 +103,53 @@ impl Estimate {
     }
 
     /// Undeclared pages above the floor, most needed first. Forgets pages
-    /// far below it. A page's need is its share of the traced light: of all
-    /// paths, and of all sun corners, the fraction that depended on it.
+    /// far below it. A page's need is its share of the traced light: the
+    /// mean of the fraction of all paths and the fraction of all sun
+    /// corners that depended on it.
     fn requests(&mut self, declared: impl Fn(IVec3) -> bool) -> Vec<PageRequest> {
         let mut requests = Vec::new();
-        let paths = self.paths.max(1.0) * PATH_SAMPLING * SCALE;
-        let corners = self.corners.max(1.0) * SCALE;
-        let floor = floor();
-        let mut spread = [(0usize, 0f32); 4];
+        let paths = self.paths.max(1.0) * PATH_SAMPLING * SCALE * 2.0;
+        let corners = self.corners.max(1.0) * SCALE * 2.0;
         self.pages
             .retain(|&page, &mut Tally { path, sun, heading }| {
                 let need = path / paths + sun / corners;
-                if !declared(page) {
-                    for (band, limit) in [floor, floor * 0.1, floor * 0.01, 0.0].iter().enumerate()
-                    {
-                        if need >= *limit {
-                            spread[band].0 += 1;
-                            spread[band].1 += need;
-                            break;
-                        }
-                    }
-                    if need >= floor {
-                        requests.push(PageRequest {
-                            page,
-                            need,
-                            direction: heading.normalize_or_zero(),
-                        });
-                    }
+                if need >= FLOOR && !declared(page) {
+                    requests.push(PageRequest {
+                        page,
+                        need,
+                        direction: heading.normalize_or_zero(),
+                    });
                 }
-                need >= floor * 0.01
+                need >= FLOOR * 0.01
             });
-        self.traces += 1;
-        if self.traces.is_multiple_of(8) {
-            trace(format_args!(
-                "GI demand: undeclared pages (count, total share) at or above the floor {:?}, \
-                     a tenth of it {:?}, a hundredth {:?}, below {:?}; paths {:.0}, corners {:.0}, \
-                     overflow {:.0}",
-                spread[0], spread[1], spread[2], spread[3], self.paths, self.corners, self.overflow
-            ));
-        }
         requests.sort_unstable_by(|a, b| {
             b.need
                 .total_cmp(&a.need)
                 .then(a.page.to_array().cmp(&b.page.to_array()))
         });
         requests.truncate(MAX_REQUESTS);
-        if self.traces.is_multiple_of(8) {
-            let top: Vec<_> = requests
-                .iter()
-                .take(12)
-                .map(|r| (r.page.to_array(), r.need))
-                .collect();
-            trace(format_args!("  top requests {top:?}"));
-        }
         requests
     }
 }
 
-/// Folds new evidence into the estimate and republishes the requests.
+/// Folds new evidence into the estimate and republishes the requests, while
+/// a host holds [`VoxelGiDemand`]; otherwise turns the evidence off.
 pub(super) fn update(
     runtime: Res<super::VoxelGiRuntime>,
-    view: Option<Res<super::gpu::view::ViewTransport>>,
+    view: Option<ResMut<super::gpu::view::ViewTransport>>,
     demand: Option<ResMut<VoxelGiDemand>>,
     mut estimate: Local<Estimate>,
 ) {
-    let (Some(view), Some(mut demand)) = (view, demand) else {
+    let Some(mut view) = view else {
+        return;
+    };
+    if view.3 != demand.is_some() {
+        view.3 = demand.is_some();
+        // Starting or stopping: begin again from fresh evidence.
+        *estimate = Estimate::default();
+        view.2.lock().unwrap().clear();
+    }
+    let Some(mut demand) = demand else {
         return;
     };
     let evidence = std::mem::take(&mut *view.2.lock().unwrap());
@@ -225,22 +175,48 @@ pub(super) fn update(
     }
 }
 
-/// The undeclared pages GI's light would use, most needed first.
+/// GI's hint for where loading geometry would change its light: the
+/// undeclared pages its rays reached, most needed first.
 ///
 /// GI lights the pages a host declares. A host that loads only what its
 /// cameras see leaves out geometry that still shapes the visible light:
 /// walls behind the camera bounce it, and terrain toward the sun shadows
-/// it. This resource names those pages, so a host with a loading or memory
-/// budget spends it where a load changes the picture.
+/// it. GI's rays find those gaps; this resource names them, so a host with
+/// a loading or memory budget can spend what is left of it where a load
+/// changes the picture.
+///
+/// It is a hint, and following it is the host's choice. GI does not pace
+/// it: what to load, how much and when stays with the host. We recommend
+/// following it once what the cameras see has loaded. Until then most
+/// requests name pages the view is about to load anyway, and loading
+/// visible geometry first matters more.
+///
+/// Demand is opt-in. Insert this resource (`app.init_resource::<VoxelGiDemand>()`)
+/// to have GI tally and rank it; remove it to stop. Without it GI's rays
+/// record nothing and nothing is read back. A ranking needs about a second
+/// of fresh rays after insertion or a large camera move.
 ///
 /// To follow it:
-/// - load [`requests`](Self::requests) in order, as far as your budget
-///   allows, re-reading them when [`generation`](Self::generation) changes;
-/// - declare what you hold through [`VoxelGiInput`](crate::VoxelGiInput):
-///   `page_loaded` for pages with anything in them, `pages_empty` for space
-///   you know is empty, including pages GI asked for that turned out empty.
+/// - read [`requests`](Self::requests) when [`generation`](Self::generation)
+///   changes; each ranking replaces the last, and pages declared since are
+///   left out of the next one;
+/// - load them in order, as far as your budget allows: each names a page
+///   ([`VOXEL_GI_PAGE_EDGE`](crate::VOXEL_GI_PAGE_EDGE) voxels on a side),
+///   which your own chunks may cover in part or several times over;
+/// - declare what you load through [`VoxelGiInput`](crate::VoxelGiInput):
+///   `page_loaded` for pages with anything in them, and `pages_empty` for
+///   space you know is empty, including requested pages that turned out
+///   empty, or GI will ask for them again;
+/// - while [`VoxelGiStats::geometry_pending`](crate::VoxelGiStats::geometry_pending)
+///   is set, GI has not yet taken in what you declared, so a ranking may
+///   still name pages you just loaded.
 ///
-/// Hosts that keep everything nearby loaded can ignore it.
+/// Looking ahead is the host's job too. Light that reaches an empty page
+/// carries on to the next, so the next requests will likely lie further
+/// along each request's [`direction`](PageRequest::direction); a host can
+/// load or query ahead along it with whatever its own world offers (cheap
+/// emptiness checks, coarse levels, generator bounds). Hosts that keep
+/// everything nearby loaded can ignore demand.
 #[derive(Resource, Clone, Debug, Default, PartialEq)]
 pub struct VoxelGiDemand(Arc<Ranking>);
 
@@ -255,12 +231,18 @@ struct Ranking {
 pub struct PageRequest {
     /// Page coordinates (world voxels divided by 32, rounded down).
     pub page: IVec3,
-    /// The share of GI's traced light that depends on it (0 to 1),
-    /// comparable only with other requests' needs.
+    /// Its share of GI's traced light: the mean of the share of GI's paths
+    /// and the share of its sun visibility that reached the page and could
+    /// go no further. All requests' needs together come to at most about 1
+    /// (they are sampled estimates), so a host can stop at a cumulative
+    /// share as well as at a count. Shares are recent (about a one second
+    /// half-life), and say how much light depends on the page, not how much
+    /// loading it would change.
     pub need: f32,
-    /// The way GI's rays were heading when they reached it (unit length,
-    /// or zero). If the page turns out empty, the next requests will likely
-    /// lie further along it: a host can load ahead in this direction.
+    /// The way GI's rays were heading when they reached it, weighted by
+    /// the light they carried (unit length, or zero if they disagree
+    /// completely). For looking ahead: if the page turns out empty, the
+    /// next requests will likely lie further along it.
     pub direction: Vec3,
 }
 
@@ -278,7 +260,8 @@ impl VoxelGiDemand {
         self.0.generation
     }
 
-    /// Undeclared pages worth loading, most needed first (at most 1,024).
+    /// Undeclared pages worth loading, most needed first (at most 1,024,
+    /// none needing under 1e-5).
     pub fn requests(&self) -> &[PageRequest] {
         &self.0.requests
     }
@@ -328,15 +311,15 @@ mod tests {
                 // declared since
                 (key(IVec3::NEG_X), 80 * sample, 0, IVec3::ZERO),
             ],
-            ..default()
         };
         estimate.add(&evidence, IVec3::ZERO);
         let requests = estimate.requests(|page| page == IVec3::NEG_X);
         let pages: Vec<_> = requests.iter().map(|r| r.page).collect();
         assert_eq!(pages, [IVec3::Z, IVec3::X]);
-        assert!((requests[0].need - 0.1).abs() < 1e-4, "{requests:?}");
+        // Path and sun shares count half each.
+        assert!((requests[0].need - 0.05).abs() < 1e-4, "{requests:?}");
         assert!(
-            (requests[1].need - 40.0 / 4096.0).abs() < 1e-4,
+            (requests[1].need - 20.0 / 4096.0).abs() < 1e-4,
             "{requests:?}"
         );
         assert_eq!(requests[0].direction, Vec3::Y);

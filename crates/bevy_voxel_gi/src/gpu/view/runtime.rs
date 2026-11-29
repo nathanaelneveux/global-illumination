@@ -781,7 +781,7 @@ fn render_view(
         return;
     }
     let changes = scene.1.clone();
-    let evidence = scene.2.clone();
+    let evidence = scene.3.then(|| scene.2.clone());
     let Some(scene) = &scene.0 else {
         return;
     };
@@ -1020,6 +1020,7 @@ fn render_view(
         .unwrap();
     let mut params = scene.params;
     params.counts.x = count;
+    params.extra.x = f32::from(evidence.is_some());
     camera
         .params
         .upload(&device, &queue, &crate::gpu::std430(&vec![params]))
@@ -1235,9 +1236,11 @@ fn render_view(
             executed,
         );
     }
-    renderer
-        .evidence
-        .collect(&device, encoder, &scene.buffers[8], &evidence);
+    if let Some(evidence) = &evidence {
+        renderer
+            .evidence
+            .collect(&device, encoder, &scene.buffers[8], evidence);
+    }
     camera.previous_clip = Some(clip);
     camera.current = 1 - camera.current;
     camera.valid = true;

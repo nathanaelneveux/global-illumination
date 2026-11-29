@@ -165,7 +165,6 @@ impl Plugin for VoxelGiPlugin {
             .init_resource::<VoxelGiSettings>()
             .init_resource::<VoxelGiEnvironment>()
             .init_resource::<VoxelGiMaterials>()
-            .init_resource::<VoxelGiDemand>()
             .add_systems(
                 Update,
                 (

@@ -13,6 +13,13 @@ The crates share one version. The format follows
   near the cameras and sun columns, buried and empty ones included. Read
   `requests()` when `generation()` changes; `new`, `priority`, `pages`,
   `limit`, `cameras`, `suns` and `receiver_radius` are gone. Experimental.
+- `VoxelGiDemand` is opt-in: insert the resource to have GI rank demand.
+  Without it GI's rays record nothing (on open terrain that costs about 3%
+  of path tracing, plus up to half a millisecond of CPU four times a
+  second). It is a hint: pacing and looking ahead are the host's, and each
+  `PageRequest` carries the `direction` GI's rays were heading. `need` is
+  now a share of GI's traced light, so all requests together sum to about
+  1 at most.
 
 ### Added
 
