@@ -89,14 +89,16 @@ where the geometry lets them).
 pub fn pages_empty(&mut self, min: IVec3, max: IVec3);   // known to hold nothing
 pub fn pages_unknown(&mut self, min: IVec3, max: IVec3); // no longer vouched for
 
-// VoxelGiDemand: need() is gone
+// VoxelGiDemand: need() is gone; opt-in since 2026-11-29 (insert it)
 pub fn generation(&self) -> u64;
 pub fn requests(&self) -> &[PageRequest]; // most needed first
 pub fn from_requests(generation, requests) -> Self; // for hosts' tests
+// PageRequest { page, need, direction }
 ```
 
 A host still loads requests in order, declares what it holds (emptiness
-included) and evicts by its own policy.
+included) and evicts by its own policy. Pacing and lookahead are the
+host's (see "Demand is the connector's", below).
 
 ## Risks
 
@@ -394,3 +396,64 @@ Why the page level cost speed, and what a coarser level would need:
   at real gaps (a second probe). Untested; the loop's shape is sensitive to
   any branch (above), so it needs the same measurement. Not worth building
   while GI's geometry is a few MB.
+
+## Pacing from used-up evidence (2026-11-29, dropped)
+
+The engine paces GI's demand for free: its ambient lane opens only once
+discovery proves the view complete. A host that loads its view
+continuously has no such gate, so branch `experiment/demand-resolved-share`
+(GI `bd3173f`, `5e8baf6`, notes `e37164f`; engine
+`experiment/gi-belief-demand-resolved` `e6f9fe8`, adapter gate deleted)
+tried pacing inside GI. Evidence ending at a page the host declared before
+GI's GPU took it in is used up; GI published `ceil(ranked × (1 − used-up
+share))` requests.
+
+On the engine fixtures (1440p offscreen, M4) the per-readback share rose to
+0.5–1.0 while the view loaded and fell under 0.1 about 0.2 s after it
+settled on cliff, cavern, torus and caves. On open terrain and the canyon
+it never rose above 0.04–0.07: sun corners end in sky above the window the
+host never loads, which dilutes it. Measured over the decayed estimate
+instead, it lagged by the estimate's one second half-life. On the engine
+it changed nothing visible (its lane already waits), and cost the cavern
+15% of its loads at the edge of the reference's noise. Frame times matched
+on every scene. A total-light threshold was considered and rejected: the
+undeclared share spans 0.00002 (torus) to 1.75 (terrain) across scenes
+and rises while terrain loads.
+
+Dropped for this release: the host decides when to follow demand, so GI
+does not pace it. Raw runs: `target/demand-rays/runs/rs*`.
+
+## Demand is the connector's (2026-11-29)
+
+- **A hint, followed by the host.** GI names the pages its rays found
+  missing; what to load, how much, when and how far ahead is the
+  connector's. The docs recommend following it once the cameras' view has
+  loaded. Before that most requests name pages the view is about to load.
+- **Lookahead is the host's.** Each request keeps its `direction` (rays'
+  heading weighted by their light) so a connector can look ahead with what
+  its engine offers (the engine's adapter walks unknown chunks; another
+  host could query generator bounds or coarse levels). GI does no
+  lookahead of its own.
+- **`need` is a share in 0–1.** The mean of a page's path share and sun
+  share, so all requests together sum to about 1 at most and a connector
+  can stop at a cumulative share as well as at a count. The floor halves
+  with it (1e-5, the same pages). Requests stay capped at 1,024.
+- **Backpressure is documented, not built:** `VoxelGiStats::geometry_pending`
+  says GI has not taken in what was declared, so a ranking may still name
+  pages just loaded.
+- **Opt-in.** GI tallies and reads back evidence only while a host holds
+  `VoxelGiDemand`. Without it the rays write nothing (`params.extra.x`,
+  the path estimator's reserved lane), the 131 KB readback is skipped and
+  the CPU estimate is dropped. The diagnostic `VOXEL_GI_DEMAND_FLOOR` and
+  `VOXEL_GI_DEMAND_TRACE` variables are gone.
+
+What demand costs when on (M4):
+
+| Part | Measured | Notes |
+|---|---|---|
+| Path tracer | +2.6, +3.2, +2.8% (12.17–12.37 → 12.48–12.72 ms) | `bench_path_demand_on_terrain`: 4,096 faces × 256 paths, fastest of 15 interleaved batches, three runs. 94% of paths end undeclared there (open sky above 12 × 12 pages), so this is near the worst case. View tracing is budgeted, so in play it shows as about 3% fewer paths per frame, not time. |
+| CPU estimate | 0.36 ms mean, 0.48 ms worst per readback | Scratch timing (not kept): a full 4,096-slot tally each readback over 21,568 tracked pages, four times a second. Typical tallies hold far fewer pages. |
+| Readback | 5.5 µs decode, a 131 KB copy and clear | Four times a second. |
+
+Worth not running when no one follows it, so it is off by default.
+
