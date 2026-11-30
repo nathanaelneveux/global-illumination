@@ -75,8 +75,15 @@ impl VoxelGiInput {
     /// crosses. Declare what you have proven empty, in boxes as large as
     /// your proofs: chunks that generated empty, or regions your generator
     /// knows are open. Empty pages cost GI one bit each, with no samples.
-    /// A page loaded later is no longer empty; [`Self::pages_unknown`]
-    /// withdraws the declaration.
+    ///
+    /// A box never overrides a loaded page: pages declared with
+    /// [`Self::page_loaded`] keep their contents, so a coarse box may cover
+    /// exact geometry. To declare a loaded page empty, unload it first.
+    /// GI applies a frame's page calls before its boxes, so
+    /// `page_unloaded(page)` and `pages_empty(page, page)` in the same frame
+    /// hand the page over in either order. A page loaded later is no longer
+    /// empty. [`Self::pages_unknown`] and [`Self::page_unloaded`] withdraw
+    /// the declaration.
     pub fn pages_empty(&mut self, min: IVec3, max: IVec3) {
         self.emptiness.push((min.min(max), min.max(max), true));
     }
@@ -87,7 +94,9 @@ impl VoxelGiInput {
         self.emptiness.push((min.min(max), min.max(max), false));
     }
 
-    /// A page was unloaded: its geometry and receivers leave GI.
+    /// A page was unloaded: its geometry and receivers leave GI, and GI no
+    /// longer knows what it holds. It also withdraws a
+    /// [`Self::pages_empty`] declaration for the page.
     pub fn page_unloaded(&mut self, page: IVec3) {
         self.pages.push((page, PageEvent::Unloaded));
     }

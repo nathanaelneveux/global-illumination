@@ -1123,6 +1123,47 @@ mod tests {
     }
 
     #[test]
+    fn unloading_hands_a_loaded_page_to_a_box_in_either_order() {
+        let mut app = app(true);
+        let page = IVec3::new(3, 0, 0);
+        let state = |app: &App| {
+            let runtime = app.world().resource::<VoxelGiRuntime>();
+            (
+                runtime.loaded_pages.contains(&page),
+                runtime.empty_pages.contains(&page),
+            )
+        };
+        app.world_mut()
+            .resource_mut::<VoxelGiInput>()
+            .page_loaded(page);
+        app.update();
+        assert_eq!(state(&app), (true, false));
+        // Box first, unload second: GI applies the unload first.
+        let mut input = app.world_mut().resource_mut::<VoxelGiInput>();
+        input.pages_empty(page, page);
+        input.page_unloaded(page);
+        app.update();
+        assert_eq!(state(&app), (false, true));
+        // Unloading an empty page makes it unknown.
+        app.world_mut()
+            .resource_mut::<VoxelGiInput>()
+            .page_unloaded(page);
+        app.update();
+        assert_eq!(state(&app), (false, false));
+        // Unload first, box second.
+        app.world_mut()
+            .resource_mut::<VoxelGiInput>()
+            .page_loaded(page);
+        app.update();
+        assert_eq!(state(&app), (true, false));
+        let mut input = app.world_mut().resource_mut::<VoxelGiInput>();
+        input.page_unloaded(page);
+        input.pages_empty(page, page);
+        app.update();
+        assert_eq!(state(&app), (false, true));
+    }
+
+    #[test]
     fn a_reloaded_page_resamples_without_an_edit() {
         let mut app = app(true);
         // An overlay kept from before the page was unloaded.
