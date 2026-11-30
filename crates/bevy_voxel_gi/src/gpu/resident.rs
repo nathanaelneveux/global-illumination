@@ -49,9 +49,8 @@ struct Slot {
 #[derive(Clone, Copy, Default, ShaderType)]
 struct Controls {
     counts: UVec4,
-    options: UVec4,
-    display: UVec4,
-    limits: UVec4,
+    records: UVec4,
+    retention: Vec4,
     schedule: UVec4,
     focus: UVec4,
     batch: UVec4,
@@ -721,27 +720,21 @@ impl ResidentAccumulator {
                     work.history_limit.min(HISTORY_LIMIT)
                 },
             ),
-            options: UVec4::new(
-                work.response_seconds.max(0.001).to_bits(),
+            records: UVec4::new(
                 (self.input_bytes.len() / 16) as u32,
-                0,
-                0,
-            ),
-            display: UVec4::new(
-                0,
-                0,
-                if work.history_recency >= 1.0 {
-                    work.history_recency.to_bits()
-                } else {
-                    1.0f32.to_bits()
-                },
-                work.measured_retention.max(0.0).to_bits(),
-            ),
-            limits: UVec4::new(
-                0,
                 self.event_count,
                 self.high_water,
                 (super::super::retention::INFLUENCE_RADIUS as u32).pow(2),
+            ),
+            retention: Vec4::new(
+                work.response_seconds.max(0.001),
+                if work.history_recency >= 1.0 {
+                    work.history_recency
+                } else {
+                    1.0
+                },
+                work.measured_retention.max(0.0),
+                0.0,
             ),
             schedule: UVec4::new(
                 work.transport_revision as u32,
@@ -1557,20 +1550,25 @@ mod tests {
         let m = UVec4::splat;
         let controls = Controls {
             counts: m(1),
-            options: m(2),
-            display: m(3),
-            limits: m(4),
-            schedule: m(5),
-            focus: m(6),
-            batch: m(7),
-            edits: m(8),
-            mirror: m(9),
+            records: m(2),
+            retention: Vec4::splat(3.0),
+            schedule: m(4),
+            focus: m(5),
+            batch: m(6),
+            edits: m(7),
+            mirror: m(8),
         };
         crate::gpu::reflect::assert_mirrors(
             &std430(&controls),
             crate::gpu::reflect::Reflection::new(&SHADER).layout("Controls"),
             &[
-                "counts", "options", "display", "limits", "schedule", "focus", "batch", "edits",
+                "counts",
+                "records",
+                "retention",
+                "schedule",
+                "focus",
+                "batch",
+                "edits",
                 "mirror",
             ],
         );

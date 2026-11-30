@@ -2,16 +2,18 @@
 // owns nine uint4s: six result records, temporal RGB, metadata, and the view
 // tier's last corner sunlight word (record 8, `store_shared_faces`).
 // Readback is a snapshot of this state, never the authority for advancing rays.
-// schedule: (transport revision tag, stable error (f32), stable samples,
-// audit interval ms); focus: (voxel.xyz, GPU pick budget); batch: (CPU
-// traced faces, batch id (28 bits, never 0), first and end slot this
-// batch's rotating classification covers); edits: (positions to measure,
-// measure entries, urgent radius^2 for a measured / an unknown edit);
-// mirror: (statistics-mirror records per batch, ...).
+// counts: (faces this batch, samples per face, clock ms, history limit);
+// records: (input records, retention events, slot high water, retention
+// influence radius^2); retention: (response seconds, history recency,
+// measured-retention constant, unused); schedule: (transport revision tag,
+// stable error (f32), stable samples, audit interval ms); focus: (voxel.xyz,
+// GPU pick budget); batch: (CPU traced faces, batch id (28 bits, never 0),
+// first and end slot this batch's rotating classification covers); edits:
+// (positions to measure, measure entries, urgent radius^2 for a measured /
+// an unknown edit); mirror: (statistics-mirror records per batch, unused).
 struct Controls {
-    counts: vec4<u32>, options: vec4<u32>, display: vec4<u32>, limits: vec4<u32>,
-    schedule: vec4<u32>, focus: vec4<u32>, batch: vec4<u32>, edits: vec4<u32>,
-    mirror: vec4<u32>,
+    counts: vec4<u32>, records: vec4<u32>, retention: vec4<f32>, schedule: vec4<u32>,
+    focus: vec4<u32>, batch: vec4<u32>, edits: vec4<u32>, mirror: vec4<u32>,
 }
 @group(0) @binding(0) var<uniform> settings: Controls;
 @group(0) @binding(1) var<storage, read_write> tasks: array<vec4<u32>>;
@@ -84,7 +86,7 @@ fn scatter_face_index(@builtin(global_invocation_id) id: vec3<u32>) {
 fn prepare(@builtin(global_invocation_id) id: vec3<u32>) {
     let control = settings.counts;
     let i = id.x;
-    if i >= settings.options.y { return; }
+    if i >= settings.records.x { return; }
     let input = inputs[i];
     if input.x == 0xffffffffu { return; }
     let base = input.x * 9u;
@@ -160,7 +162,7 @@ fn accumulate(@builtin(global_invocation_id) id: vec3<u32>) {
     // Lit faces never trust the fresh batch: right after an edit it still reads
     // neighbours' stale cached light. Measuring costs no extra rays.
     var previous_count = state[base + 1u].y & 0x7fffffffu;
-    let physical = bitcast<f32>(settings.display.w);
+    let physical = settings.retention.z;
     let change = select(0.0, pending, (state[base + 1u].y & 0x80000000u) != 0u);
     if physical > 0.0 && fresh_count > 0u && change > 0.0 {
         let old_mean = bitcast<vec4<f32>>(state[base]).rgb;
@@ -176,7 +178,7 @@ fn accumulate(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     let count = min(previous_count + fresh_count, control.w);
     // Recency k >= 1 weights sample i of n by (i/n)^(k-1); k = 1 is the mean.
-    let recency = bitcast<f32>(settings.display.z);
+    let recency = settings.retention.y;
     let alpha = select(0.0, min(recency * f32(fresh_count) / f32(max(count, 1u)), 1.0), fresh_count > 0u);
     let mean = bitcast<vec4<f32>>(output[result]);
     let second = bitcast<vec4<f32>>(output[result + 2u]);
@@ -194,7 +196,7 @@ fn accumulate(@builtin(global_invocation_id) id: vec3<u32>) {
     let uncertainty = select(min(8.0, max3(error / (vec3(0.02) + abs(radiance)))), 1.0, count < 2u);
     let noise = select(min(8.0, max3(error / (vec3(0.002) + abs(radiance)))), 1.0, count < 2u);
     let elapsed = select(1.0 / 60.0, f32(control.z - state[base + 7u].y) * 0.001, state[base + 7u].z != 0u);
-    let time_alpha = 1.0 - exp(-elapsed / bitcast<f32>(settings.options.x));
+    let time_alpha = 1.0 - exp(-elapsed / settings.retention.x);
     let evidence = f32(count) / (f32(count) + 32.0);
     let blend = min(time_alpha, evidence / (1.0 + 16.0 * noise * noise));
     let previous = bitcast<vec4<f32>>(state[base + 6u]);
@@ -294,13 +296,13 @@ fn max3(value: vec3<f32>) -> f32 { return max(value.x, max(value.y, value.z)); }
 @compute @workgroup_size(64)
 fn apply_events(@builtin(global_invocation_id) id: vec3<u32>) {
     let slot = id.x;
-    if slot >= settings.limits.z { return; }
+    if slot >= settings.records.z { return; }
     let identity = slot_meta[slot * 3u];
     if (identity.w & 8u) == 0u { return; }
     let p = bitcast<vec3<i32>>(identity.xyz);
-    let reach = settings.limits.w;
-    let event_count = settings.limits.y;
-    let resolved = resolve_retention(p, event_count, reach, bitcast<f32>(settings.display.w) > 0.0, settings.edits.z, settings.edits.w);
+    let reach = settings.records.w;
+    let event_count = settings.records.y;
+    let resolved = resolve_retention(p, event_count, reach, settings.retention.z > 0.0, settings.edits.z, settings.edits.w);
     let limit = resolved.limit;
     let measured = resolved.measured;
     let change = resolved.change;
@@ -337,7 +339,7 @@ fn binds(slot: u32, change: f32) -> bool {
     let mean = bitcast<vec4<f32>>(state[base]).rgb;
     let variance = max(bitcast<vec4<f32>>(state[base + 2u]).rgb - mean * mean, vec3(0.0));
     let lit = dot(LUMINANCE, mean) >= 0.05 * change;
-    let keep = bitcast<f32>(settings.display.w) * dot(LUMINANCE, variance) / max(change * change, 1e-30);
+    let keep = settings.retention.z * dot(LUMINANCE, variance) / max(change * change, 1e-30);
     return !lit || keep < f32(state[base + 1u].y & 0x7fffffffu);
 }
 
@@ -553,7 +555,7 @@ fn select_histogram(
 ) {
     for (var b = local; b < 1024u; b += 256u) { atomicStore(&local_histogram[b], 0u); }
     workgroupBarrier();
-    if id.x < settings.limits.z {
+    if id.x < settings.records.z {
         let key = slot_keys[id.x];
         if key != 0xffffffffu { atomicAdd(&local_histogram[min(key >> 8u, 3u) * 256u + (key & 255u)], 1u); }
     }
@@ -642,7 +644,7 @@ fn select_emit(
     workgroupBarrier();
     let slot = id.x;
     var key = 0xffffffffu;
-    if slot < settings.limits.z { key = slot_keys[slot]; }
+    if slot < settings.records.z { key = slot_keys[slot]; }
     let group = min(key >> 8u, 3u);
     let bucket = key & 255u;
     let threshold = atomicLoad(&selection[SEL_THRESHOLD + group]);
