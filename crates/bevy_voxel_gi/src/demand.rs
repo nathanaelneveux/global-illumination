@@ -28,7 +28,7 @@ const PATH_SAMPLING: f32 = 64.0;
 /// sampled paths a second behind it. A leak spread over many pages (light
 /// through a cavern's rock) hides below a higher floor (2e-4 left the
 /// cavern at 0.026 FLIP against its reference, 2e-5 at 0.015; both measured
-/// on the sum of path and sun shares, which `need` now halves).
+/// on the sum of the path and sun shares, which is twice `need`).
 const FLOOR: f32 = 1e-5;
 /// Requests published at most.
 const MAX_REQUESTS: usize = 1024;
@@ -36,9 +36,8 @@ const MAX_REQUESTS: usize = 1024;
 /// four readbacks a second).
 const DECAY: f32 = 0.84;
 
-/// One readback of the GPU tally: header counters and occupied slots (key,
-/// path weight, sun weight). Tallies that found no slot (header word 0) are
-/// left out.
+/// One readback of the GPU tally: its header counters and occupied slots.
+/// Tallies that found no slot (header word 0) are left out.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Evidence {
     pub paths: u32,
@@ -78,7 +77,7 @@ struct Tally {
 /// The running estimate the requests come from.
 #[derive(Default)]
 pub(crate) struct Estimate {
-    /// Per page: decayed path weight and sun weight (tally units).
+    /// Each page's decayed evidence.
     pages: HashMap<IVec3, Tally>,
     /// Decayed counted paths and sun corners.
     paths: f32,

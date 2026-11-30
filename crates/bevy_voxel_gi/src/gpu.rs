@@ -629,7 +629,8 @@ impl GpuTracer {
         emitters: &Arc<EmissionDistribution>,
     ) -> Result<(), String> {
         let mut work = TraceWork::from_probes(probes);
-        // As for a host that holds `VoxelGiDemand`.
+        // Tally demand as a host holding `VoxelGiDemand` would, so tests can
+        // read it back.
         work.demand = true;
         self.trace_compact(scene, sources, materials, &mut work, samples, emitters)?;
         work.copy_measurements(probes);

@@ -16,9 +16,9 @@ struct RayResult {
 // that region's coordinates and `status` says whether declared geometry lay
 // beyond it (2) or not (0).
 const UNDECLARED: u32 = 0xfffffffeu;
-// The first missing region a `visible_geometry` ray crossed as air, or the
-// first region past the declared bounds it left through, for
-// demand (`gap_crossed` says whether there was one). Reset by every trace.
+// For demand: the first missing region a `visible_geometry` ray crossed as
+// air, or the first region past the declared bounds it left through.
+// `gap_crossed` says whether there was one. Reset by every trace.
 var<private> gap_region: vec3<i32>;
 var<private> gap_crossed: bool;
 

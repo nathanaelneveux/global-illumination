@@ -317,6 +317,7 @@ impl VoxelWorldConfig for PrototypeWorld {
     /// streams. GI traces the geometry behind the camera; unloading it
     /// relights a corner when the camera returns (`house`). The LoD flight
     /// streams 200 chunks and keeps unloading out of view, as 0.17 did there.
+    /// `VOXEL_GI_LAB_DEMAND` also unloads out of view (see [`lab_demand`]).
     fn chunk_despawn_strategy(&self) -> ChunkDespawnStrategy {
         if self.scene == ScenePreset::Lod || lab_demand().is_some() {
             ChunkDespawnStrategy::FarAwayOrOutOfView

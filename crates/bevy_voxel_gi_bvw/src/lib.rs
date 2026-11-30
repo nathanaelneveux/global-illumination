@@ -333,9 +333,9 @@ struct Reach<'a> {
 }
 
 impl<C> PageCoverage<C> {
-    /// Declares what GI's requests ask for within reach: each requested page,
-    /// after the pages hinted empty along its direction. Whether GI heard of
-    /// any page.
+    /// Declares what GI's requests ask for within reach. From each requested
+    /// page along its direction, pages hinted empty are declared empty and
+    /// the first page that is not is loaded. Whether GI heard of any page.
     fn follow(
         &mut self,
         input: &mut VoxelGiInput,
@@ -395,8 +395,8 @@ impl<C> PageCoverage<C> {
     }
 }
 
-/// BVW's chunk distance from a camera's level-0 chunk, squared, measured as
-/// BVW measures it for the level-0 chunk at `page`.
+/// The squared distance in chunks from the level-0 chunk at `page` to the
+/// nearest camera's, as BVW measures it. `None` without cameras.
 fn chunk_distance_squared(page: IVec3, cameras: &[IVec3]) -> Option<i32> {
     cameras
         .iter()
@@ -426,7 +426,11 @@ fn follow_demand<C>(
     let cameras: Vec<IVec3> = cameras
         .iter()
         .map(|camera| {
-            (camera.translation().floor().as_ivec3()).div_euclid(IVec3::splat(CHUNK as i32))
+            camera
+                .translation()
+                .floor()
+                .as_ivec3()
+                .div_euclid(IVec3::splat(CHUNK as i32))
         })
         .collect();
     let spawning = (config.spawning_distance() as i32).pow(2);
@@ -663,13 +667,14 @@ fn refresh_source<C>(
     if source.get().is_some() && !input.is_changed() && !config.is_changed() {
         return;
     }
-    if generator.is_none() || config.is_changed() {
-        *generator = Some(Arc::new(config.voxel_lookup_delegate()));
+    if config.is_changed() {
+        *generator = None;
     }
+    let generator = generator.get_or_insert_with(|| Arc::new(config.voxel_lookup_delegate()));
     source.set(BvwSource {
         chunks: published_chunks(&world),
         voxels: world.get_voxel_fn(),
-        generator: Arc::clone(generator.as_ref().unwrap()),
+        generator: Arc::clone(generator),
         cameras: cameras.iter().map(GlobalTransform::translation).collect(),
         config: config.clone(),
     });

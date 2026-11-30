@@ -229,26 +229,22 @@ fn geometry_bounds_detach_but_ordinary_edits_reuse_allocations() {
     );
 }
 
-/// Traversal cost on a terrain-like scene: rays from above and from just
-/// over the ground in hashed directions, strict and gap-crossing. Prints
-/// the fastest of five timed dispatches. Same source in every build it
-/// compares (a profiling aid, not a regression).
-#[test]
-#[ignore = "traversal microbenchmark"]
-fn bench_traversal_on_terrain() {
-    let mut gpu = super::tests::native_tracer();
-    let height = |x: i32, z: i32| {
-        20 + (12.0 * (x as f32 / 37.0).sin() + 10.0 * (z as f32 / 53.0).cos()) as i32
-    };
+/// The benchmarks' ground height at a column.
+fn terrain_height(x: i32, z: i32) -> i32 {
+    20 + (12.0 * (x as f32 / 37.0).sin() + 10.0 * (z as f32 / 53.0).cos()) as i32
+}
+
+/// The benchmarks' terrain-like scene: `side` by `side` columns of pages,
+/// seven pages tall, solid below `terrain_height`.
+fn terrain_scene(side: i32) -> Arc<TransportScene> {
     let mut pages = Vec::new();
-    for pz in 0..12 {
-        for px in 0..12 {
+    for pz in 0..side {
+        for px in 0..side {
             for py in -1..6 {
-                let page = IVec3::new(px, py, pz);
                 let mut values = vec![AIR; volume_len(PAGE_SIZE)];
                 for z in 0..32 {
                     for x in 0..32 {
-                        let top = height(px * 32 + x, pz * 32 + z);
+                        let top = terrain_height(px * 32 + x, pz * 32 + z);
                         for y in 0..32 {
                             if py * 32 + y < top {
                                 values[linear_index(
@@ -259,12 +255,22 @@ fn bench_traversal_on_terrain() {
                         }
                     }
                 }
-                pages.push((page, values));
+                pages.push((IVec3::new(px, py, pz), values));
             }
         }
     }
-    let scene = Arc::new(TransportScene::with_page_delta(&default(), pages, &[]));
-    gpu.synchronize_geometry(&scene).unwrap();
+    Arc::new(TransportScene::with_page_delta(&default(), pages, &[]))
+}
+
+/// Traversal cost on a terrain-like scene: rays from above and from just
+/// over the ground in hashed directions, strict and gap-crossing. Prints
+/// the fastest of five timed dispatches. Same source in every build it
+/// compares (a profiling aid, not a regression).
+#[test]
+#[ignore = "traversal microbenchmark"]
+fn bench_traversal_on_terrain() {
+    let mut gpu = super::tests::native_tracer();
+    gpu.synchronize_geometry(&terrain_scene(12)).unwrap();
     let geometry = gpu.geometry_display().unwrap();
     let device = &gpu.context.device;
     let queue = &gpu.context.queue;
@@ -399,37 +405,11 @@ fn bench(@builtin(global_invocation_id) id: vec3<u32>) {{
 #[ignore = "lookup microbenchmark"]
 fn bench_point_lookups_on_terrain() {
     let mut gpu = super::tests::native_tracer();
-    let height = |x: i32, z: i32| {
-        20 + (12.0 * (x as f32 / 37.0).sin() + 10.0 * (z as f32 / 53.0).cos()) as i32
-    };
-    let mut pages = Vec::new();
     let side: i32 = std::env::var("BENCH_PAGES")
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(12);
-    for pz in 0..side {
-        for px in 0..side {
-            for py in -1..6 {
-                let mut values = vec![AIR; volume_len(PAGE_SIZE)];
-                for z in 0..32 {
-                    for x in 0..32 {
-                        let top = height(px * 32 + x, pz * 32 + z);
-                        for y in 0..32 {
-                            if py * 32 + y < top {
-                                values[linear_index(
-                                    UVec3::new(x as u32, y as u32, z as u32),
-                                    PAGE_SIZE,
-                                )] = 2;
-                            }
-                        }
-                    }
-                }
-                pages.push((IVec3::new(px, py, pz), values));
-            }
-        }
-    }
-    let scene = Arc::new(TransportScene::with_page_delta(&default(), pages, &[]));
-    gpu.synchronize_geometry(&scene).unwrap();
+    gpu.synchronize_geometry(&terrain_scene(side)).unwrap();
     let geometry = gpu.geometry_display().unwrap();
     let device = &gpu.context.device;
     let queue = &gpu.context.queue;
@@ -564,32 +544,7 @@ fn bench(@builtin(global_invocation_id) id: vec3<u32>) {
 fn bench_path_demand_on_terrain() {
     use crate::sources::DirectionalTransportLight;
     let mut gpu = super::tests::native_tracer();
-    let height = |x: i32, z: i32| {
-        20 + (12.0 * (x as f32 / 37.0).sin() + 10.0 * (z as f32 / 53.0).cos()) as i32
-    };
-    let mut pages = Vec::new();
-    for pz in 0..12 {
-        for px in 0..12 {
-            for py in -1..6 {
-                let mut values = vec![AIR; volume_len(PAGE_SIZE)];
-                for z in 0..32 {
-                    for x in 0..32 {
-                        let top = height(px * 32 + x, pz * 32 + z);
-                        for y in 0..32 {
-                            if py * 32 + y < top {
-                                values[linear_index(
-                                    UVec3::new(x as u32, y as u32, z as u32),
-                                    PAGE_SIZE,
-                                )] = 2;
-                            }
-                        }
-                    }
-                }
-                pages.push((IVec3::new(px, py, pz), values));
-            }
-        }
-    }
-    let scene = Arc::new(TransportScene::with_page_delta(&default(), pages, &[]));
+    let scene = terrain_scene(12);
     let sources = TransportSources {
         directional: vec![DirectionalTransportLight {
             direction: Vec3::new(0.4, 0.8, 0.3).normalize(),
@@ -605,7 +560,7 @@ fn bench_path_demand_on_terrain() {
         .map(|i| {
             let x = 8 + (i % 64) * 6;
             let z = 8 + (i / 64) * 6;
-            SurfaceProbe::new(IVec3::new(x, height(x, z) - 1, z), 1 << 2)
+            SurfaceProbe::new(IVec3::new(x, terrain_height(x, z) - 1, z), 1 << 2)
         })
         .collect();
     let mut fastest = [f32::INFINITY; 2];
