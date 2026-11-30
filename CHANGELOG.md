@@ -70,6 +70,9 @@ unchanged. See "Migrating from 0.2" below.
 - A change of the loaded world's bounds still copies the top-level field and
   repacks every region header, and the GPU starts a new buffer generation.
   Other scene builds cost the change.
+- Demand tallies every GI camera's rays in one table. With cameras a
+  multiple of 32,768 voxels apart in y or z, or 65,536 in x, a request can
+  name a page near the wrong camera.
 - Demand is measured on voxel_engine's fixtures and the lab's `house`, not
   against a fully loaded reference. On the lab's `house`, `with_demand()`
   removes about 70% of the relight that out-of-view unloading causes when
