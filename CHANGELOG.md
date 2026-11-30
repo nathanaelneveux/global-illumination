@@ -29,18 +29,21 @@ the `bevy_voxel_world` connector can follow it. Demand was unqualified in
   Trace, measured in steps), the main opaque pass fell from 7.2-7.3 ms to
   6.1 ms over these changes.
 - `bevy_voxel_world` 0.19.3.
+- GI's shaders bind one more storage buffer per stage (demand's tally),
+  with demand on or off. World-cache transport now needs 11.
 
 ### Added
 
 - `PageRequest`: a requested `page`, its `need` (a share of GI's traced
-  light, so all requests together sum to about 1 at most) and the
-  `direction` GI's rays were heading. `PageRequest::pages_ahead()` walks
-  the pages past the request along that direction, for looking ahead.
-  `PageRequest::new` builds one for tests. GI may add fields in a minor
-  release.
+  light, for comparing pages and budgeting) and the `direction` GI's rays
+  were heading. `PageRequest::pages_ahead()` walks the pages past the
+  request along that direction, for looking ahead. `PageRequest::new`
+  builds one for tests. GI may add fields in a minor release.
 - `VoxelGiInput::pages_empty` and `pages_unknown`: declare boxes of empty
   space, and withdraw them. GI's rays cross declared space as air, and
-  demand never requests it. A box never overrides a loaded page.
+  demand never requests it. A box never overrides a loaded page, and costs
+  in proportion to its volume (each page is built as eight empty
+  regions).
 - `bevy_voxel_gi_bvw`: `VoxelGiBvwPlugin::with_demand()` follows GI's
   demand. Once BVW has loaded its view, the connector generates the pages
   GI's light reached that BVW does not keep, from the world's
@@ -70,10 +73,15 @@ the `bevy_voxel_world` connector can follow it. Demand was unqualified in
   removes about three quarters of the relight that out-of-view unloading
   causes when the camera returns to a view. The settled image is about
   0.6% brighter than with every chunk kept, because GI also holds sky and
-  terrain that BVW never spawned.
+  terrain that BVW never spawned. These measurements predate the release
+  review's fixes to the demand tally (far-tier paths no longer count, and
+  a receiver's own shadow rays count at full weight).
 - `bevy_voxel_gi_bvw`: without `chunk_fill_hint`, `with_demand()` asks
-  for open sky one page at a time. GI follows BVW's own mesher, so a
-  host's meshing function can draw something else.
+  for open sky one page at a time. A page it holds keeps the level of
+  detail it was generated at until a chunk covers it or it leaves reach.
+  With demand, write voxels with `BvwVoxelEdits::set_voxel`, because BVW's
+  own `set_voxel` reaches GI only through a chunk. GI follows BVW's own
+  mesher, so a host's meshing function can draw something else.
 - 0.3 is measured on an Apple M4 (Metal). 0.1 was also tested on an AMD
   RX 7900 XT (Vulkan, DX12 with DXC).
 
