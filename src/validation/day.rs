@@ -1,7 +1,6 @@
 //! Day cycle: the canyon under a slowly rotating sun. Records how much
 //! history the moving sun leaves and what it costs; the paired captures show
-//! flicker. Sample counts are the CPU mirror: run with
-//! `config/gi-mirror-full.ron` when they must be current.
+//! flicker. Sample counts are the CPU mirror of the GPU's and can lag it.
 use super::*;
 use crate::world_environment::SunAngle;
 
