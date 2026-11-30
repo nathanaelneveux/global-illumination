@@ -202,11 +202,18 @@ it:
 - `spawning_distance`: pages stay in GI's world, under BVW's chunks or not,
   until they are beyond it from every camera.
 
+Report edits with `BvwVoxelEdits::set_voxel` when you use demand. GI may
+hold a page that BVW has no chunk for, and BVW's own `set_voxel` reaches GI
+only when BVW republishes a chunk there.
+
 Demand costs about 3% of GI's path tracing and up to half a millisecond of
 CPU four times a second, plus generating the pages it asks for. To follow
 `VoxelGiDemand` with your own policy instead, insert it yourself and
-declare pages through `VoxelGiInput`; the connector samples any declared
-page no chunk covers from your generator.
+declare pages through `VoxelGiInput`. The connector samples any declared
+page that no chunk covers from your generator. A page under one of BVW's
+chunks belongs to the connector, though: when that chunk despawns, the
+connector unloads the page, so declare it again if your policy still
+holds it.
 
 See the [core guide](https://github.com/nathanaelneveux/global-illumination/blob/HEAD/crates/bevy_voxel_gi/README.md)
 for platform setup, budgets and troubleshooting.

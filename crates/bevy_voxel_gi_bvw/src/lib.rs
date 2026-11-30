@@ -50,7 +50,12 @@ impl<C> VoxelGiBvwPlugin<C> {
     /// `chunk_fill_hint` says are empty are declared empty first, so a world
     /// that hints its open space resolves it in one round. Pages followed
     /// this way stay in GI's world, under BVW's chunks or not, until they
-    /// are beyond the spawning distance of every camera.
+    /// are beyond the spawning distance of every camera. A page keeps the
+    /// level it was generated at until a chunk covers it or it leaves.
+    ///
+    /// Write voxels with [`BvwVoxelEdits::set_voxel`]: GI may hold a page
+    /// that BVW has no chunk for, and BVW's own `set_voxel` reaches GI only
+    /// through a chunk.
     ///
     /// The world's own settings steer it: `spawning_distance` bounds it,
     /// `chunk_fill_hint` looks ahead and `chunk_lod` sets how finely far
@@ -296,15 +301,15 @@ impl<C> PageCoverage<C> {
                     input.page_loaded(page);
                     self.pages.insert(page, key);
                 }
-                // A page demand holds goes back to the generator, or to
-                // declared empty, instead of leaving GI.
+                // A page demand holds goes back to the generator instead of
+                // leaving GI. One held empty does too: the world's lookup
+                // keeps edits made while BVW kept a chunk there.
                 (Some(_), None) => {
                     self.pages.remove(&page);
-                    match self.held.get(&page) {
-                        Some(Held::Loaded) => input.page_loaded(page),
-                        Some(Held::Empty) => {
-                            input.page_unloaded(page);
-                            input.pages_empty(page, page);
+                    match self.held.get_mut(&page) {
+                        Some(held) => {
+                            *held = Held::Loaded;
+                            input.page_loaded(page);
                         }
                         None => input.page_unloaded(page),
                     }
@@ -1208,17 +1213,16 @@ mod tests {
             gi.step(&[], &[], &keys),
             expect(|i| {
                 i.page_loaded(solid);
-                i.page_unloaded(open);
-                i.pages_empty(open, open);
+                i.page_loaded(open);
             }),
-            "back to the generator and to declared empty, not out of GI"
+            "back to the generator, with any edit BVW made there, not out of GI"
         );
         // A chunk over a held page keeps it when it leaves reach.
         gi.publish(FakeChunk::new(solid, 0));
         gi.step(&[keys[0]], &[keys[0]], &[]);
         gi.input = VoxelGiInput::tracked();
         assert!(gi.coverage.release(&mut gi.input, |_| false));
-        assert_eq!(gi.input, expect(|i| i.pages_unknown(open, open)));
+        assert_eq!(gi.input, expect(|i| i.page_unloaded(open)));
         gi.remove(keys[0]);
         assert_eq!(
             gi.step(&[], &[], &[keys[0]]),
