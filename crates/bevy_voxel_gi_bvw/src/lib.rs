@@ -10,8 +10,8 @@ pub use material::{
 use bevy::platform::collections::{HashMap, HashSet};
 use bevy::prelude::*;
 use bevy_voxel_gi::{
-    GiVoxel, PageSample, VoxelGiInput, VoxelGiSource, VoxelGiSystems, VoxelSource, coarse_page,
-    dense_page,
+    GiVoxel, PageRequest, PageSample, VoxelGiDemand, VoxelGiInput, VoxelGiSource, VoxelGiStats,
+    VoxelGiSystems, VoxelSource, coarse_page, dense_page,
 };
 use bevy_voxel_world::prelude::*;
 use std::marker::PhantomData;
@@ -22,11 +22,44 @@ use std::sync::Arc;
 pub const MAX_GI_LOD: LodLevel = 5;
 
 /// Connects the `VoxelWorld<C>` to voxel GI.
-pub struct VoxelGiBvwPlugin<C>(PhantomData<C>);
+pub struct VoxelGiBvwPlugin<C> {
+    demand: bool,
+    _world: PhantomData<C>,
+}
 
 impl<C> Default for VoxelGiBvwPlugin<C> {
     fn default() -> Self {
-        Self(PhantomData)
+        Self {
+            demand: false,
+            _world: PhantomData,
+        }
+    }
+}
+
+impl<C> VoxelGiBvwPlugin<C> {
+    /// Also load the geometry GI's light reaches beyond what BVW keeps: the
+    /// connector turns on [`VoxelGiDemand`] and follows it.
+    ///
+    /// Once BVW has loaded its view (no spawned chunk is pending or
+    /// generating) and GI has taken in what was declared
+    /// ([`VoxelGiStats::geometry_pending`]), each new ranking is followed:
+    /// every requested page within `spawning_distance` of a
+    /// `VoxelWorldCamera` that no spawned chunk covers is generated as BVW
+    /// would generate it there (`voxel_lookup_delegate`, at the level
+    /// `chunk_lod` gives it). Along each request's direction, pages that
+    /// `chunk_fill_hint` says are empty are declared empty first, so a world
+    /// that hints its open space resolves it in one round. Pages followed
+    /// this way stay in GI's world, under BVW's chunks or not, until they
+    /// are beyond the spawning distance of every camera.
+    ///
+    /// The world's own settings steer it: `spawning_distance` bounds it,
+    /// `chunk_fill_hint` looks ahead and `chunk_lod` sets how finely far
+    /// pages are generated. Demand costs about 3% of GI's path tracing and
+    /// some CPU four times a second, so leave it off when BVW keeps
+    /// everything GI needs (`ChunkDespawnStrategy::FarAway`).
+    pub fn with_demand(mut self) -> Self {
+        self.demand = true;
+        self
     }
 }
 
@@ -41,12 +74,26 @@ where
             "a level-0 BVW chunk must be one GI page"
         );
         material::install(app);
-        app.init_resource::<PageCoverage<C>>().add_systems(
-            Update,
-            (forward_chunk_events::<C>, refresh_source::<C>)
-                .chain()
-                .before(VoxelGiSystems),
-        );
+        app.init_resource::<PageCoverage<C>>();
+        if self.demand {
+            app.init_resource::<VoxelGiDemand>().add_systems(
+                Update,
+                (
+                    forward_chunk_events::<C>,
+                    follow_demand::<C>,
+                    refresh_source::<C>,
+                )
+                    .chain()
+                    .before(VoxelGiSystems),
+            );
+        } else {
+            app.add_systems(
+                Update,
+                (forward_chunk_events::<C>, refresh_source::<C>)
+                    .chain()
+                    .before(VoxelGiSystems),
+            );
+        }
     }
 }
 
@@ -174,7 +221,23 @@ struct PageCoverage<C> {
     /// Spawned chunks' keys, for chunks a game system despawns without
     /// BVW announcing it.
     entities: HashMap<Entity, ChunkKey>,
+    /// Pages declared for GI's demand. They outlast the chunks BVW
+    /// publishes over them, until BVW's cameras leave them behind.
+    held: HashMap<IVec3, Held>,
+    /// BVW's cameras' level-0 chunks when held pages were last checked.
+    cameras: Vec<IVec3>,
+    /// The demand ranking last followed.
+    followed: Option<u64>,
     _world: PhantomData<C>,
+}
+
+/// How a page declared for demand is held.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Held {
+    /// Loaded: generated where no chunk covers it.
+    Loaded,
+    /// Declared empty from its fill hint.
+    Empty,
 }
 
 impl<C> Default for PageCoverage<C> {
@@ -183,6 +246,9 @@ impl<C> Default for PageCoverage<C> {
             pages: HashMap::default(),
             retiring: Vec::new(),
             entities: HashMap::default(),
+            held: HashMap::default(),
+            cameras: Vec::new(),
+            followed: None,
             _world: PhantomData,
         }
     }
@@ -230,15 +296,200 @@ impl<C> PageCoverage<C> {
                     input.page_loaded(page);
                     self.pages.insert(page, key);
                 }
+                // A page demand holds goes back to the generator, or to
+                // declared empty, instead of leaving GI.
                 (Some(_), None) => {
-                    input.page_unloaded(page);
                     self.pages.remove(&page);
+                    match self.held.get(&page) {
+                        Some(Held::Loaded) => input.page_loaded(page),
+                        Some(Held::Empty) => {
+                            input.page_unloaded(page);
+                            input.pages_empty(page, page);
+                        }
+                        None => input.page_unloaded(page),
+                    }
                 }
                 _ => continue,
             }
             told = true;
         }
         told
+    }
+}
+
+/// What a demand round needs to know about BVW's world, per page.
+struct Reach<'a> {
+    /// Within BVW's spawning distance of a camera.
+    within: &'a dyn Fn(IVec3) -> bool,
+    /// A spawned chunk covers the page: BVW publishes it.
+    spawned: &'a dyn Fn(IVec3) -> bool,
+    /// The page's fill hint says it is empty, and no edit reached it.
+    hinted_empty: &'a dyn Fn(IVec3) -> bool,
+}
+
+impl<C> PageCoverage<C> {
+    /// Declares what GI's requests ask for within reach: each requested page,
+    /// after the pages hinted empty along its direction. Whether GI heard of
+    /// any page.
+    fn follow(
+        &mut self,
+        input: &mut VoxelGiInput,
+        requests: &[PageRequest],
+        reach: &Reach,
+    ) -> bool {
+        let mut told = false;
+        for request in requests {
+            for page in pages_along(request.page, request.direction) {
+                if !(reach.within)(page) || self.pages.contains_key(&page) || (reach.spawned)(page)
+                {
+                    break;
+                }
+                match self.held.get(&page) {
+                    // Open space already declared: the light went on.
+                    Some(Held::Empty) => continue,
+                    Some(Held::Loaded) => break,
+                    None => {}
+                }
+                told = true;
+                if (reach.hinted_empty)(page) {
+                    input.pages_empty(page, page);
+                    self.held.insert(page, Held::Empty);
+                } else {
+                    input.page_loaded(page);
+                    self.held.insert(page, Held::Loaded);
+                    break;
+                }
+            }
+        }
+        told
+    }
+
+    /// Withdraws the held pages out of reach; a chunk still over one keeps
+    /// it until BVW retires the chunk. Whether GI heard of any page.
+    fn release(&mut self, input: &mut VoxelGiInput, within: impl Fn(IVec3) -> bool) -> bool {
+        let mut told = false;
+        let mut gone: Vec<_> = self
+            .held
+            .iter()
+            .filter(|(page, _)| !within(**page))
+            .map(|(&page, &held)| (page, held))
+            .collect();
+        gone.sort_unstable_by_key(|(page, _)| (page.z, page.y, page.x));
+        for (page, held) in gone {
+            self.held.remove(&page);
+            if self.pages.contains_key(&page) {
+                continue;
+            }
+            told = true;
+            match held {
+                Held::Loaded => input.page_unloaded(page),
+                Held::Empty => input.pages_unknown(page, page),
+            }
+        }
+        told
+    }
+}
+
+/// The pages a ray from `start`'s centre along `direction` passes through,
+/// `start` first; only `start` for a zero direction. Unbounded otherwise.
+fn pages_along(start: IVec3, direction: Vec3) -> impl Iterator<Item = IVec3> {
+    let direction = if direction.is_finite() {
+        direction
+    } else {
+        Vec3::ZERO
+    };
+    let step = IVec3::from_array(
+        direction
+            .to_array()
+            .map(|d| (d > 0.0) as i32 - (d < 0.0) as i32),
+    );
+    let delta = direction.abs().recip();
+    std::iter::successors(Some((start, delta * 0.5)), move |&(page, mut next)| {
+        (step != IVec3::ZERO).then(|| {
+            let axis = (0..3).min_by(|&a, &b| next[a].total_cmp(&next[b])).unwrap();
+            let mut page = page;
+            page[axis] += step[axis];
+            next[axis] += delta[axis];
+            (page, next)
+        })
+    })
+    .map(|(page, _)| page)
+}
+
+/// BVW's chunk distance from a camera's level-0 chunk, squared, measured as
+/// BVW measures it for the level-0 chunk at `page`.
+fn chunk_distance_squared(page: IVec3, cameras: &[IVec3]) -> Option<i32> {
+    cameras
+        .iter()
+        .map(|camera| page.distance_squared(*camera))
+        .min()
+}
+
+/// BVW retires chunks this much beyond the spawning distance (squared
+/// chunks, `RETIRE_MARGIN_SQUARED` in BVW's streaming policy).
+const RETIRE_MARGIN_SQUARED: i32 = 1;
+
+/// Follows GI's demand once BVW has loaded its view and GI has taken in the
+/// last round, and withdraws held pages BVW's cameras left behind.
+#[allow(clippy::too_many_arguments)]
+fn follow_demand<C>(
+    mut input: ResMut<VoxelGiInput>,
+    mut coverage: ResMut<PageCoverage<C>>,
+    demand: Option<Res<VoxelGiDemand>>,
+    stats: Res<VoxelGiStats>,
+    world: VoxelWorld<C>,
+    config: Res<C>,
+    chunks: Query<&Chunk<C>>,
+    cameras: Query<&GlobalTransform, With<VoxelWorldCamera<C>>>,
+) where
+    C: VoxelWorldConfig<MaterialIndex = u8> + Resource,
+{
+    let cameras: Vec<IVec3> = cameras
+        .iter()
+        .map(|camera| {
+            (camera.translation().floor().as_ivec3()).div_euclid(IVec3::splat(CHUNK as i32))
+        })
+        .collect();
+    let spawning = (config.spawning_distance() as i32).pow(2);
+    let mut told = false;
+    if cameras != coverage.cameras {
+        let retire = spawning + RETIRE_MARGIN_SQUARED;
+        told |= coverage.release(input.bypass_change_detection(), |page| {
+            chunk_distance_squared(page, &cameras).is_some_and(|d| d <= retire)
+        });
+        coverage.cameras = cameras.clone();
+    }
+    let round = demand.filter(|demand| Some(demand.generation()) != coverage.followed);
+    if let Some(demand) = round
+        && !stats.geometry_pending
+        && !chunks.iter().any(|chunk| {
+            matches!(
+                world.chunk_state(chunk.key()),
+                Some(ChunkStatus::Pending | ChunkStatus::Generating)
+            )
+        })
+    {
+        coverage.followed = Some(demand.generation());
+        let edited: HashSet<IVec3> = world
+            .edited_chunks()
+            .into_iter()
+            .map(|(chunk, _)| chunk)
+            .collect();
+        let reach = Reach {
+            within: &|page| chunk_distance_squared(page, &cameras).is_some_and(|d| d <= spawning),
+            spawned: &|page| world.chunk_at(page * CHUNK as i32).is_some(),
+            hinted_empty: &|page| {
+                !edited.contains(&page)
+                    && matches!(
+                        config.chunk_fill_hint(ChunkKey::new(page, 0)),
+                        FillHint::Uniform(WorldVoxel::Air | WorldVoxel::Unset)
+                    )
+            },
+        };
+        told |= coverage.follow(input.bypass_change_detection(), demand.requests(), &reach);
+    }
+    if told {
+        input.set_changed();
     }
 }
 
@@ -910,6 +1161,196 @@ mod tests {
         assert_eq!(
             generation_level(&LodWorld, page * 10, &[Vec3::ZERO]),
             MAX_GI_LOD
+        );
+    }
+
+    fn request(page: IVec3, direction: Vec3) -> PageRequest {
+        PageRequest {
+            page,
+            need: 0.01,
+            direction,
+        }
+    }
+
+    #[test]
+    fn lookahead_walks_the_pages_a_ray_crosses() {
+        let walk = |direction| {
+            pages_along(IVec3::ZERO, direction)
+                .take(5)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(walk(Vec3::ZERO), [IVec3::ZERO]);
+        assert_eq!(
+            walk(Vec3::NEG_Y),
+            (0..5).map(|y| IVec3::new(0, -y, 0)).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            walk(Vec3::new(1.0, 0.5, 0.0).normalize()),
+            [
+                IVec3::ZERO,
+                IVec3::X,
+                IVec3::new(1, 1, 0),
+                IVec3::new(2, 1, 0),
+                IVec3::new(3, 1, 0)
+            ]
+        );
+        assert_eq!(walk(Vec3::NAN), [IVec3::ZERO]);
+    }
+
+    #[test]
+    fn a_round_loads_requests_after_the_hinted_open_space_along_them() {
+        let mut gi = Coverage::new();
+        // Reach: 5 chunks of the camera at the origin; open above y = 0; a
+        // spawned chunk at (0, 0, -2).
+        let reach = Reach {
+            within: &|page| page.length_squared() <= 25,
+            spawned: &|page| page == IVec3::new(0, 0, -2),
+            hinted_empty: &|page| page.y >= 1,
+        };
+        let requests = [
+            request(IVec3::Y, Vec3::Y),
+            request(IVec3::new(3, 0, 0), Vec3::X),
+            request(IVec3::new(9, 0, 0), Vec3::ZERO),
+            request(IVec3::new(0, 0, -2), Vec3::ZERO),
+            request(IVec3::new(2, 0, 0), Vec3::NEG_X),
+        ];
+        assert!(gi.coverage.follow(&mut gi.input, &requests, &reach));
+        let expected = expect(|i| {
+            (1..=5).for_each(|y| i.pages_empty(IVec3::new(0, y, 0), IVec3::new(0, y, 0)));
+            // Not hinted: loaded, and the walk stops there.
+            i.page_loaded(IVec3::new(3, 0, 0));
+            i.page_loaded(IVec3::new(2, 0, 0));
+        });
+        assert_eq!(
+            std::mem::take(&mut gi.input),
+            expected,
+            "out of reach and BVW's own chunks are left alone"
+        );
+        // Again: everything is held, and held open space is walked through.
+        gi.input = VoxelGiInput::tracked();
+        assert!(!gi.coverage.follow(&mut gi.input, &requests, &reach));
+        assert_eq!(gi.input, VoxelGiInput::tracked());
+    }
+
+    #[test]
+    fn held_pages_outlive_bvws_chunks_over_them_and_leave_out_of_reach() {
+        let mut gi = Coverage::new();
+        let (solid, open) = (IVec3::X, IVec3::Y);
+        let reach = Reach {
+            within: &|_| true,
+            spawned: &|_| false,
+            hinted_empty: &|page| page == open,
+        };
+        let requests = [request(solid, Vec3::ZERO), request(open, Vec3::ZERO)];
+        gi.coverage.follow(&mut gi.input, &requests, &reach);
+        let chunks = [FakeChunk::new(solid, 0), FakeChunk::new(open, 0)];
+        let keys = chunks.clone().map(|chunk| chunk.key);
+        for chunk in chunks {
+            gi.publish(chunk);
+        }
+        assert_eq!(
+            gi.step(&keys, &keys, &[]),
+            expect(|i| {
+                i.page_loaded(solid);
+                i.page_loaded(open);
+            }),
+            "BVW's chunks take over"
+        );
+        for key in keys {
+            gi.remove(key);
+        }
+        assert_eq!(
+            gi.step(&[], &[], &keys),
+            expect(|i| {
+                i.page_loaded(solid);
+                i.page_unloaded(open);
+                i.pages_empty(open, open);
+            }),
+            "back to the generator and to declared empty, not out of GI"
+        );
+        // A chunk over a held page keeps it when it leaves reach.
+        gi.publish(FakeChunk::new(solid, 0));
+        gi.step(&[keys[0]], &[keys[0]], &[]);
+        gi.input = VoxelGiInput::tracked();
+        assert!(gi.coverage.release(&mut gi.input, |_| false));
+        assert_eq!(gi.input, expect(|i| i.pages_unknown(open, open)));
+        gi.remove(keys[0]);
+        assert_eq!(
+            gi.step(&[], &[], &[keys[0]]),
+            expect(|i| i.page_unloaded(solid)),
+            "released: it leaves with its chunk"
+        );
+        assert!(gi.coverage.held.is_empty());
+    }
+
+    #[test]
+    fn demand_is_followed_once_bvw_has_loaded_and_gi_has_taken_it_in() {
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, VoxelWorldPlugin::<TestWorld>::minimal()))
+            .insert_resource(VoxelGiInput::tracked())
+            .insert_resource(VoxelGiStats {
+                geometry_pending: true,
+                ..default()
+            })
+            .init_resource::<PageCoverage<TestWorld>>()
+            .insert_resource(VoxelGiDemand::from_requests(
+                1,
+                [request(IVec3::new(0, 0, 5), Vec3::Z)],
+            ))
+            .add_systems(
+                Update,
+                (
+                    forward_chunk_events::<TestWorld>,
+                    follow_demand::<TestWorld>,
+                )
+                    .chain(),
+            );
+        app.world_mut().spawn((
+            Camera3d::default(),
+            VoxelWorldCamera::<TestWorld>::default(),
+        ));
+        let loading = |app: &mut App| {
+            app.world_mut()
+                .run_system_once(
+                    |world: VoxelWorld<TestWorld>, chunks: Query<&Chunk<TestWorld>>| {
+                        chunks.is_empty()
+                            || chunks.iter().any(|chunk| {
+                                matches!(
+                                    world.chunk_state(chunk.key()),
+                                    Some(ChunkStatus::Pending | ChunkStatus::Generating)
+                                )
+                            })
+                    },
+                )
+                .unwrap()
+        };
+        let held = |app: &App| {
+            app.world()
+                .resource::<PageCoverage<TestWorld>>()
+                .held
+                .clone()
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        app.update();
+        assert!(loading(&mut app), "BVW starts loading its view");
+        while loading(&mut app) {
+            assert!(held(&app).is_empty(), "nothing is followed while BVW loads");
+            assert!(std::time::Instant::now() < deadline, "BVW never loaded");
+            app.update();
+        }
+        app.update();
+        assert!(held(&app).is_empty(), "nor while GI has geometry pending");
+        app.world_mut()
+            .resource_mut::<VoxelGiStats>()
+            .geometry_pending = false;
+        app.update();
+        assert_eq!(
+            held(&app),
+            HashMap::from_iter([(IVec3::new(0, 0, 5), Held::Loaded)])
+        );
+        assert_eq!(
+            app.world().resource::<PageCoverage<TestWorld>>().followed,
+            Some(1)
         );
     }
 }

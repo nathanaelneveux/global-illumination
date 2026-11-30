@@ -31,6 +31,12 @@ The crates share one version. The format follows
 
 ### Added
 
+- `bevy_voxel_gi_bvw`: `VoxelGiBvwPlugin::with_demand()` follows GI's
+  demand. Once BVW has loaded its view, pages GI's light reaches that BVW
+  does not keep are generated into GI's world from the world's
+  `voxel_lookup_delegate`, within `spawning_distance`; `chunk_fill_hint`
+  looks ahead along each request and `chunk_lod` sets the level. An
+  alternative to `ChunkDespawnStrategy::FarAway`. Experimental.
 - `VoxelGiInput::pages_empty` and `pages_unknown`: declare boxes of empty
   space, which GI's rays cross as air and demand never requests.
 
