@@ -173,6 +173,17 @@ impl PageEdits {
     pub(super) fn insert(&mut self, voxel: IVec3, material: u16) {
         Arc::make_mut(self.0.entry(page_of(voxel)).or_default()).insert(voxel, material);
     }
+
+    /// Drops one voxel's edit, and the page's entry with its last one.
+    fn remove(&mut self, voxel: IVec3) {
+        let page = page_of(voxel);
+        if let Some(edits) = self.0.get_mut(&page) {
+            Arc::make_mut(edits).remove(&voxel);
+            if edits.is_empty() {
+                self.0.remove(&page);
+            }
+        }
+    }
 }
 
 /// The bounding box of the pages that hold the host's geometry: pages
@@ -259,6 +270,9 @@ pub(super) fn ingest_input(
             }
             PageEvent::Resample => {
                 runtime.page_edits.0.remove(&page);
+                if runtime.empty_pages.contains(&page) {
+                    runtime.interest.stale = true;
+                }
                 if runtime.loaded_pages.contains(&page) || runtime.empty_pages.contains(&page) {
                     runtime.dirty_pages.insert(page);
                     runtime.full_resample_pages.insert(page);
@@ -304,6 +318,7 @@ pub(super) fn ingest_input(
     // a page declared empty.
     if explicit_dirty.all_loaded {
         runtime.page_edits.0.clear();
+        runtime.interest.stale = true;
         let pages: Vec<_> = runtime
             .loaded_pages
             .iter()
@@ -316,8 +331,17 @@ pub(super) fn ingest_input(
     }
     for voxel in explicit_dirty.voxels.drain() {
         let page = page_of(voxel);
-        runtime.page_edits.0.remove(&page);
-        if runtime.loaded_pages.contains(&page) || runtime.empty_pages.contains(&page) {
+        let loaded = runtime.loaded_pages.contains(&page);
+        let empty = runtime.empty_pages.contains(&page);
+        if empty && !loaded {
+            // A page declared empty has no source to resample: the voxel goes
+            // back to air, and the page's other exact edits stay.
+            runtime.page_edits.remove(voxel);
+            runtime.interest.stale = true;
+        } else {
+            runtime.page_edits.0.remove(&page);
+        }
+        if loaded || empty {
             runtime.dirty_pages.insert(page);
             runtime.full_resample_pages.insert(page);
             runtime.dirty_voxels.insert(voxel);
@@ -1167,10 +1191,30 @@ mod tests {
                 .empty_pages
                 .contains(&IVec3::X)
         );
+        // Marking a voxel of a declared page drops only its edit, since the
+        // page has no source: other edits stay.
+        app.world_mut()
+            .resource_mut::<VoxelGiInput>()
+            .edit_voxel(IVec3::new(50, 1, 1), GiVoxel::solid(2));
+        app.update();
+        built(&mut app);
+        app.world_mut()
+            .resource_mut::<VoxelGiInput>()
+            .mark_voxel(IVec3::new(50, 1, 1));
+        app.update();
+        let scene = built(&mut app);
+        assert_eq!(
+            scene.regions[&IVec3::new(3, 0, 0)].uniform_material(),
+            Some(AIR)
+        );
+        assert_ne!(
+            scene.regions[&IVec3::new(2, 0, 0)].uniform_material(),
+            Some(AIR)
+        );
         // Dropping a declared page's edits builds it as air again.
         let edited = IVec3::new(2, 0, 0);
         let drops: [fn(&mut VoxelGiInput); 3] = [
-            |input| input.mark_voxel(IVec3::new(34, 1, 1)),
+            |input| input.mark_voxel(IVec3::new(33, 1, 1)),
             |input| input.resample_page(IVec3::X),
             |input| input.mark_all_loaded(),
         ];

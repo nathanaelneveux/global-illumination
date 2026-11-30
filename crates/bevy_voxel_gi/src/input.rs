@@ -132,7 +132,9 @@ impl VoxelGiInput {
     /// Requests an authoritative resample of the voxel's page.
     ///
     /// This discards the previous edit overlay for the page. Include earlier
-    /// edits in the source if they should survive the resample.
+    /// edits in the source if they should survive the resample. A page
+    /// declared with [`Self::pages_empty`] has no source: the voxel goes back
+    /// to air, and the page's other exact edits stay.
     pub fn mark_voxel(&mut self, voxel: IVec3) {
         // A later untracked write supersedes an earlier exact value, including
         // when both notifications arrive before GI drains this frame.
