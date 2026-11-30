@@ -65,6 +65,23 @@ pub(crate) fn unwrap_key(key: u32, near: IVec3) -> IVec3 {
     )
 }
 
+/// The page a tally key names, unwrapped near each camera page and taken
+/// from the camera it lies nearest. The GPU tallies every camera's rays
+/// into one table, so a page near a second camera far from the first
+/// decodes correctly. Cameras a whole wrap apart (65,536 voxels in x,
+/// 32,768 in y or z) still share keys: a page near one decodes near
+/// whichever camera is nearer its alias.
+fn unwrap_near(key: u32, cameras: &[IVec3]) -> IVec3 {
+    cameras
+        .iter()
+        .map(|&camera| {
+            let page = unwrap_key(key, camera);
+            (page, (page - camera).abs().max_element())
+        })
+        .min_by_key(|&(_, distance)| distance)
+        .map_or_else(|| unwrap_key(key, IVec3::ZERO), |(page, _)| page)
+}
+
 /// A page's decayed evidence: path weight, sun weight (tally units) and the
 /// weighted sum of the rays' directions.
 #[derive(Clone, Copy, Default)]
@@ -85,7 +102,9 @@ pub(crate) struct Estimate {
 }
 
 impl Estimate {
-    fn add(&mut self, evidence: &Evidence, near: IVec3) {
+    /// Folds in a readback, naming each tallied page by the camera it is
+    /// nearest (pages, see [`unwrap_near`]).
+    fn add(&mut self, evidence: &Evidence, cameras: &[IVec3]) {
         for value in self.pages.values_mut() {
             value.path *= DECAY;
             value.sun *= DECAY;
@@ -94,7 +113,7 @@ impl Estimate {
         self.paths = self.paths * DECAY + evidence.paths as f32;
         self.corners = self.corners * DECAY + evidence.corners as f32;
         for &(key, path, sun, heading) in &evidence.pages {
-            let value = self.pages.entry(unwrap_key(key, near)).or_default();
+            let value = self.pages.entry(unwrap_near(key, cameras)).or_default();
             value.path += path as f32;
             value.sun += sun as f32;
             value.heading += heading.as_vec3();
@@ -152,15 +171,16 @@ pub(super) fn update(
         return;
     };
     let evidence = std::mem::take(&mut *view.2.lock().unwrap());
-    let Some(camera) = runtime.cameras.first() else {
-        return;
-    };
-    if evidence.is_empty() {
+    let cameras: Vec<IVec3> = runtime
+        .cameras
+        .iter()
+        .map(|camera| camera.div_euclid(Vec3::splat(PAGE_EDGE as f32)).as_ivec3())
+        .collect();
+    if cameras.is_empty() || evidence.is_empty() {
         return;
     }
-    let near = camera.div_euclid(Vec3::splat(PAGE_EDGE as f32)).as_ivec3();
     for evidence in &evidence {
-        estimate.add(evidence, near);
+        estimate.add(evidence, &cameras);
     }
     let requests = estimate.requests(|page| {
         runtime.loaded_pages.contains(&page) || runtime.empty_pages.contains(&page)
@@ -387,6 +407,24 @@ mod tests {
     }
 
     #[test]
+    fn tally_keys_decode_near_the_camera_they_lie_nearest() {
+        // Two cameras 600 pages apart along z: past half of z's wrap, so
+        // decoding near the first camera alone misplaces the second's pages.
+        let cameras = [IVec3::ZERO, IVec3::new(0, 0, 600)];
+        for page in [
+            IVec3::new(3, -2, 5),
+            IVec3::new(-4, 1, 590),
+            IVec3::new(0, 0, 611),
+        ] {
+            assert_eq!(unwrap_near(key(page), &cameras), page, "{page}");
+        }
+        assert_eq!(
+            unwrap_key(key(IVec3::new(0, 0, 611)), IVec3::ZERO).z,
+            611 - 1024
+        );
+    }
+
+    #[test]
     fn requests_rank_undeclared_shares_above_the_floor_and_decay() {
         let mut estimate = Estimate::default();
         // 64 counted paths stand for 4,096; a weight of 64 is one sample.
@@ -405,7 +443,7 @@ mod tests {
                 (key(IVec3::NEG_X), 80 * sample, 0, IVec3::ZERO),
             ],
         };
-        estimate.add(&evidence, IVec3::ZERO);
+        estimate.add(&evidence, &[IVec3::ZERO]);
         let requests = estimate.requests(|page| page == IVec3::NEG_X);
         let pages: Vec<_> = requests.iter().map(|r| r.page).collect();
         assert_eq!(pages, [IVec3::Z, IVec3::X]);
@@ -427,7 +465,7 @@ mod tests {
                     corners: 100,
                     ..default()
                 },
-                IVec3::ZERO,
+                &[IVec3::ZERO],
             );
         }
         assert!(estimate.requests(|_| false).is_empty());
