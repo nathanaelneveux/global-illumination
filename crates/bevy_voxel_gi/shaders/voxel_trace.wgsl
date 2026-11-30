@@ -25,6 +25,8 @@ struct FaceResult {
 fn write_result(face_index: u32, mean: vec4<f32>, second: vec4<f32>, known: u32) {
     let task = tasks[face_index];
     let normal = face_normal(task.face);
+    // The receiver's own light counts at full weight for demand.
+    demand_weight = 1.0;
     let direct = direct_at(vec3<f32>(task.voxel) + vec3(0.5) + normal * 0.5, normal);
     let inverse = 1.0 / f32(max(known, 1u));
     let offset = face_index * 6u;

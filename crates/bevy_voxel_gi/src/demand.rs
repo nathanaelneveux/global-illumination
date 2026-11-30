@@ -238,11 +238,14 @@ pub struct PageRequest {
     pub page: IVec3,
     /// Its share of GI's traced light: the mean of the share of GI's paths
     /// and the share of its sun visibility that reached the page and could
-    /// go no further. All requests' needs together come to at most about 1
-    /// (they are sampled estimates), so a host can stop at a cumulative
-    /// share as well as at a count. Shares are recent (about a one second
-    /// half-life), and say how much light depends on the page, not how much
-    /// loading it would change.
+    /// go no further. Paths are the view and world-cache tiers'. The far
+    /// tier crosses unloaded space as air, so it neither asks for pages nor
+    /// counts. A path can stop at several pages (its own ray and each
+    /// shadow ray), so needs can sum to more than 1. They are sampled
+    /// estimates for comparing pages, and a host can budget by a
+    /// cumulative share as well as by a count. Shares are recent (about a
+    /// one second half-life), and say how much light depends on the page,
+    /// not how much loading it would change.
     pub need: f32,
     /// The way GI's rays were heading when they reached it, weighted by
     /// the light they carried (unit length, or zero if they disagree

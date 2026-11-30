@@ -484,7 +484,9 @@ fn advance_path(initial: PathState, stream: u32, sequence: u32, steps: u32, term
         // Every exit below completes the path. Only a surviving continuation
         // clears this flag, allowing the dispatch boundary to pause it.
         state.done = true;
-        if bounce == 0u && step == 0u && params.extra.x != 0.0 && (pcg(stream ^ pcg(sequence)) & 63u) == 0u {
+        // Counts the paths that can tally demand: the far tier's budgeted
+        // rays cross missing regions as air and never report one.
+        if !BUDGETED_RAYS && bounce == 0u && step == 0u && params.extra.x != 0.0 && (pcg(stream ^ pcg(sequence)) & 63u) == 0u {
             atomicAdd(&demand_tally[1], 1u);
         }
         demand_weight = luminance(state.throughput.value.rgb);
