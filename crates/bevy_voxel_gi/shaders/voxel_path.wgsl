@@ -17,7 +17,7 @@ struct Params {
     minimum: vec4<i32>, // xyz: scene bounds, w: shared corner task count
     maximum: vec4<i32>, // xyz: scene bounds, w: directional light count
     environment: vec4<f32>,
-    extra: vec4<f32>, // reserved, directional horizon, emitter power/count
+    extra: vec4<f32>, // demand evidence on (1) or off (0), directional horizon, emitter power/count
     transport: vec4<f32>, // shortened diffuse/voxel-emitter reach, reserved
 }
 struct Material {
@@ -61,6 +61,47 @@ struct Energy {
 // needs this count anyway. That difference was judged not worth a second
 // cache load on the hottest path (no performance measurement is implied).
 const CACHE_MIN_SAMPLES: u32 = 16u;
+
+// Demand evidence (`demand.rs`): how much traced light ended at undeclared
+// space, per page. Words 0-3: overflowed tallies, counted paths (one in 64),
+// counted sun corners (one in 8), reserved. Then DEMAND_SLOTS slots of eight
+// words: key (page mod 2048/1024/1024 plus an occupied bit), path weight,
+// sun weight, then the weighted sum of the rays' directions (x, y, z, as
+// two's-complement 1/64ths), and three reserved. Weights are 1/64ths. The
+// CPU reads and clears it. Nothing is written while `params.extra.x` is zero
+// (no host holds `VoxelGiDemand`).
+@group(0) @binding(11) var<storage, read_write> demand_tally: array<atomic<u32>>;
+const DEMAND_SLOTS: u32 = 4096u;
+const DEMAND_SCALE: f32 = 64.0;
+// The weight a strict ray's undeclared stop carries, set before each trace
+// by the caller that knows its share of the sample (0: not tallied).
+var<private> demand_weight: f32;
+
+fn note_demand(region: vec3<i32>, weight: f32, channel: u32, direction: vec3<f32>) {
+    if weight <= 0.0 || params.extra.x == 0.0 { return; }
+    let page = bitcast<vec3<u32>>(region >> vec3<u32>(1u));
+    let key = 0x80000000u | (page.x & 2047u) | ((page.y & 1023u) << 11u) | ((page.z & 1023u) << 21u);
+    let amount = u32(min(weight, 1024.0) * DEMAND_SCALE + 0.5);
+    if amount == 0u { return; }
+    var slot = pcg(key) & (DEMAND_SLOTS - 1u);
+    for (var probe = 0u; probe < 8u; probe += 1u) {
+        let base = 4u + slot * 8u;
+        let claimed = atomicCompareExchangeWeak(&demand_tally[base], 0u, key);
+        if claimed.exchanged || claimed.old_value == key {
+            atomicAdd(&demand_tally[base + 1u + channel], amount);
+            let heading = bitcast<vec3<u32>>(vec3<i32>(round(direction * f32(amount))));
+            atomicAdd(&demand_tally[base + 3u], heading.x);
+            atomicAdd(&demand_tally[base + 4u], heading.y);
+            atomicAdd(&demand_tally[base + 5u], heading.z);
+            return;
+        }
+        slot = (slot + 1u) & (DEMAND_SLOTS - 1u);
+    }
+    atomicAdd(&demand_tally[0], 1u);
+}
+fn luminance(value: vec3<f32>) -> f32 {
+    return dot(value, vec3(0.2126, 0.7152, 0.0722));
+}
 
 struct CachedEnergy { found: bool, value: vec4<f32> }
 fn cached_energy(voxel: vec3<i32>, face: u32) -> CachedEnergy {
@@ -239,6 +280,9 @@ fn hemisphere(n: vec3<f32>, u: f32, v: f32) -> vec3<f32> {
 fn trace(origin: vec3<f32>, direction: vec3<f32>, max_distance: f32) -> RayResult {
     var result = trace_domain_limited(origin, direction, max_distance, BUDGETED_RAYS, PATH_STEPS);
     if BUDGETED_RAYS && result.status == 2u && result.material == 0xffffffffu { result.status = 0u; }
+    // Unknown, or sky assumed through undeclared space: the sample's light
+    // depends on what that page holds.
+    if result.material == UNDECLARED { note_demand(result.voxel, demand_weight, 0u, direction); }
     return result;
 }
 
@@ -258,6 +302,12 @@ fn sky_corner_visibility(position: vec3<f32>) -> u32 {
         // the streaming directory into opaque slabs; continue to real occluders.
         // Path transport's analytic direct energy uses strict trace().
         let visibility = trace_domain(origin, direction, params.extra.y, true).status;
+        // Lit through undeclared space: a caster may hide there. One corner
+        // evaluation in eight is counted.
+        if bit == 0u && params.extra.x != 0.0 && (pcg(bitcast<u32>(position.x) ^ pcg(bitcast<u32>(position.y) ^ pcg(bitcast<u32>(position.z)))) & 7u) == 0u {
+            atomicAdd(&demand_tally[2], 1u);
+            if visibility == 0u && gap_crossed { note_demand(gap_region, 1.0, 1u, direction); }
+        }
         if visibility == 2u { word = 0u; break; }
         if visibility == 0u { word |= 1u << bit; }
         bit += 1u;
@@ -434,6 +484,12 @@ fn advance_path(initial: PathState, stream: u32, sequence: u32, steps: u32, term
         // Every exit below completes the path. Only a surviving continuation
         // clears this flag, allowing the dispatch boundary to pause it.
         state.done = true;
+        // Counts the paths that can tally demand: the far tier's budgeted
+        // rays cross missing regions as air and never report one.
+        if !BUDGETED_RAYS && bounce == 0u && step == 0u && params.extra.x != 0.0 && (pcg(stream ^ pcg(sequence)) & 63u) == 0u {
+            atomicAdd(&demand_tally[1], 1u);
+        }
+        demand_weight = luminance(state.throughput.value.rgb);
         let hit = trace_diffuse(state.origin, state.direction);
         if bounce == 0u { state.result.first_hit = hit; }
         if hit.status == 0u {
@@ -444,6 +500,7 @@ fn advance_path(initial: PathState, stream: u32, sequence: u32, steps: u32, term
         if hit.status == 2u { state.result.unknown = true; break; }
         if hit.status == 3u { break; }
         let material = materials[hit.material];
+        demand_weight = luminance(state.throughput.value.rgb * material.diffuse.rgb);
         let direct = direct_at(hit.position, hit.normal);
         let emission_weight = material.emission_extra.y;
         let delta = hit.position - state.origin;
@@ -504,6 +561,7 @@ struct ReceiverPath {
 fn sample_receiver_path(surface: vec3<f32>, normal: vec3<f32>, stream: u32, sequence: u32) -> ReceiverPath {
     var result: ReceiverPath;
     result.direction = hemisphere(normal, sample_1d(stream, sequence, 0u), sample_1d(stream, sequence, 1u));
+    demand_weight = 1.0;
     result.emitter = sample_emitter(surface, normal, stream, sequence, 0u);
     // Cosine sampling: cosine / pdf is exactly one for the continuation.
     if dot(normal, result.direction) > 0.0 {

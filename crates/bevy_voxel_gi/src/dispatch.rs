@@ -29,6 +29,7 @@ pub(super) fn start_trace_task(
     mut stats: ResMut<VoxelGiStats>,
     gpu_device: Option<Res<gpu::GpuTransportDevice>>,
     settings: Res<VoxelGiSettings>,
+    demand: Option<Res<super::VoxelGiDemand>>,
     mut timings: ResMut<GiWorkTimings>,
 ) {
     let _timing = timings.main_scope(super::telemetry::MainStage::TraceDispatch);
@@ -90,6 +91,7 @@ pub(super) fn start_trace_task(
     };
     selected.transport = runtime.transport;
     selected.view_transport = true;
+    selected.demand = demand.is_some();
     selected.shared_view_cache = settings.cache_radius().is_some();
     selected.response_seconds = settings.display_response_seconds();
     selected.measured_retention = settings.measured_retention();

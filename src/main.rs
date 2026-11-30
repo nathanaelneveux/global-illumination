@@ -116,9 +116,14 @@ fn main() -> AppExit {
     app.insert_resource(bevy_voxel_gi::VoxelGiInput::tracked());
     app.add_plugins(gi_lab::GiLabPlugin);
     if gi_lab::gi_enabled() {
+        let connector = bevy_voxel_gi_bvw::VoxelGiBvwPlugin::<terrain::PrototypeWorld>::default();
         app.add_plugins((
             VoxelGiPlugin,
-            bevy_voxel_gi_bvw::VoxelGiBvwPlugin::<terrain::PrototypeWorld>::default(),
+            if terrain::lab_demand() == Some(true) {
+                connector.with_demand()
+            } else {
+                connector
+            },
         ));
     } else {
         gi_lab::init_gi_off_resources(&mut app);

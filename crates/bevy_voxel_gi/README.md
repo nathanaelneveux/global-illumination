@@ -20,7 +20,7 @@ For your own voxel storage, add the core crate to your app.
 ```toml
 [dependencies]
 bevy = "0.20"
-bevy_voxel_gi = "0.2"
+bevy_voxel_gi = "0.3"
 ```
 
 To see a working room first, run the example from a
@@ -149,12 +149,23 @@ Tell GI whenever the world changes:
 
 ### Choosing what to load
 
-GI lights the pages you declare and treats the rest as empty. If you stream
-only what the camera sees, light changes when you turn: the walls behind
-the camera stop bouncing light, and terrain toward the sun stops casting
-shadows. `VoxelGiDemand` ranks pages by GI's need for them, from the cameras
-outward and along each sun's shadow column. Spend a loading budget in that
-order. If you keep everything near the camera loaded, you can ignore it.
+GI lights the pages you declare. Space you haven't declared is unknown. A
+ray that crosses it toward declared geometry is dropped, and a ray with
+nothing declared beyond it counts as sky. Declare space you know is empty
+with `VoxelGiInput::pages_empty`, and GI crosses it as air. A box never
+overrides a loaded page, so unload a page before you declare it empty.
+
+If you stream only what the camera sees, light changes when you turn: the
+walls behind the camera stop bouncing light, and terrain toward the sun
+stops casting shadows. Insert `VoxelGiDemand` and GI lists the undeclared
+pages its rays reached, most needed first. The list is a hint for where
+loading would change the light. Once what the camera sees has loaded, load
+the requests in that order as far as your budget allows, and declare those
+that turn out empty. Each `PageRequest` carries the direction GI's rays
+were heading. `pages_ahead()` walks the pages past the request along it,
+so you can check them with whatever your engine offers. If you keep
+everything near the camera loaded and declared, leave demand out, and GI
+spends nothing on it.
 
 To watch an edit change the light, run the
 [`edits` example](https://github.com/nathanaelneveux/global-illumination/blob/HEAD/crates/bevy_voxel_gi/examples/edits.rs):

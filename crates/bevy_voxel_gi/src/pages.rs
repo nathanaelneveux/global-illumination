@@ -1,7 +1,7 @@
 //! Page bookkeeping between host input and scene builds: residency of
 //! world-cache receivers, exact edit overlays, and the worker scene build that
 //! samples changed pages from the host's `VoxelSource`.
-use super::input::{PageEvent, VoxelGiInput, VoxelGiSource};
+use super::input::{PageEvent, PageSample, VoxelGiInput, VoxelGiSource};
 use super::telemetry::GiWorkTimings;
 use super::world::{
     PAGE_EDGE, PAGE_SIZE, PageVoxels, TransportScene, affected_probe_pages, focus_distance_squared,
@@ -18,14 +18,12 @@ use std::time::Instant;
 /// camera moving back and forth across it does not churn pages.
 const RECEIVER_HYSTERESIS: f32 = PAGE_EDGE as f32;
 
-/// The active `VoxelGiCamera`s this frame, read once: residency, demand,
-/// scene builds and dispatch all rank by `runtime.cameras`.
+/// The active `VoxelGiCamera`s this frame, read once: residency, scene
+/// builds and dispatch all rank by `runtime.cameras`.
 pub(super) fn track_cameras(
     mut runtime: ResMut<VoxelGiRuntime>,
-    settings: Res<super::VoxelGiSettings>,
     cameras: Query<(&Camera, &GlobalTransform), With<super::VoxelGiCamera>>,
     plain: Query<&Camera, (With<Camera3d>, Without<super::VoxelGiCamera>)>,
-    demand: Option<ResMut<super::VoxelGiDemand>>,
 ) {
     let active = cameras
         .iter()
@@ -43,9 +41,6 @@ pub(super) fn track_cameras(
             "Voxel GI: no active camera has `VoxelGiCamera`, so nothing is lit; \
              add it to the cameras that show your world"
         );
-    }
-    if let Some(mut demand) = demand {
-        super::demand::refresh(&mut demand, &runtime, &settings);
     }
 }
 
@@ -178,9 +173,21 @@ impl PageEdits {
     pub(super) fn insert(&mut self, voxel: IVec3, material: u16) {
         Arc::make_mut(self.0.entry(page_of(voxel)).or_default()).insert(voxel, material);
     }
+
+    /// Drops one voxel's edit, and the page's entry with its last one.
+    fn remove(&mut self, voxel: IVec3) {
+        let page = page_of(voxel);
+        if let Some(edits) = self.0.get_mut(&page) {
+            Arc::make_mut(edits).remove(&voxel);
+            if edits.is_empty() {
+                self.0.remove(&page);
+            }
+        }
+    }
 }
 
-/// The bounding box of the pages the host has declared loaded: view
+/// The bounding box of the pages that hold the host's geometry: pages
+/// declared loaded, and pages declared empty that hold exact edits. View
 /// discovery and the far tier only light pixels inside it. Inside, geometry
 /// the host has rendered but GI has not yet published keeps a pending
 /// receiver; outside (a host rendering beyond its GI interest) there is
@@ -204,12 +211,13 @@ impl Interest {
         );
     }
 
-    /// The interest in 16-voxel regions (inclusive), refreshed if due.
-    pub(super) fn regions(&mut self, loaded: &HashSet<IVec3>) -> Option<(IVec3, IVec3)> {
+    /// The interest in 16-voxel regions (inclusive), refreshed from `pages`
+    /// if due.
+    fn regions(&mut self, pages: impl IntoIterator<Item = IVec3>) -> Option<(IVec3, IVec3)> {
         self.frames += 1;
         if self.stale && self.frames >= Self::RECOMPUTE_FRAMES {
             self.pages = None;
-            for &page in loaded {
+            for page in pages {
                 self.load(page);
             }
             self.stale = false;
@@ -218,6 +226,20 @@ impl Interest {
         let per_page = (PAGE_EDGE / 16) as i32;
         self.pages
             .map(|(min, max)| (min * per_page, max * per_page + IVec3::splat(per_page - 1)))
+    }
+}
+
+impl super::VoxelGiRuntime {
+    /// The display interest in 16-voxel regions (see [`Interest`]).
+    pub(super) fn interest_regions(&mut self) -> Option<(IVec3, IVec3)> {
+        let empty = &self.empty_pages;
+        let edited_empty = self
+            .page_edits
+            .0
+            .keys()
+            .filter(|page| empty.contains(*page));
+        self.interest
+            .regions(self.loaded_pages.iter().chain(edited_empty).copied())
     }
 }
 
@@ -236,6 +258,7 @@ pub(super) fn ingest_input(
     for (page, event) in std::mem::take(&mut explicit_dirty.pages) {
         match event {
             PageEvent::Loaded | PageEvent::Changed => {
+                runtime.empty_pages.remove(&page);
                 runtime.loaded_pages.insert(page);
                 runtime.interest.load(page);
                 runtime.removed_pages.remove(&page);
@@ -247,13 +270,17 @@ pub(super) fn ingest_input(
             }
             PageEvent::Resample => {
                 runtime.page_edits.0.remove(&page);
-                if runtime.loaded_pages.contains(&page) {
+                if runtime.empty_pages.contains(&page) {
+                    runtime.interest.stale = true;
+                }
+                if runtime.loaded_pages.contains(&page) || runtime.empty_pages.contains(&page) {
                     runtime.dirty_pages.insert(page);
                     runtime.full_resample_pages.insert(page);
                 }
             }
             PageEvent::Unloaded => {
                 runtime.loaded_pages.remove(&page);
+                runtime.empty_pages.remove(&page);
                 runtime.interest.stale = true;
                 runtime.dirty_pages.remove(&page);
                 runtime.full_resample_pages.remove(&page);
@@ -261,17 +288,60 @@ pub(super) fn ingest_input(
             }
         }
     }
+    // Declared emptiness becomes air pages, built without sampling the
+    // source; withdrawing it makes them unknown again. Pages the host holds
+    // as loaded keep their contents.
+    for (min, max, empty) in std::mem::take(&mut explicit_dirty.emptiness) {
+        for z in min.z..=max.z {
+            for y in min.y..=max.y {
+                for x in min.x..=max.x {
+                    let page = IVec3::new(x, y, z);
+                    if empty {
+                        if !runtime.loaded_pages.contains(&page) && runtime.empty_pages.insert(page)
+                        {
+                            runtime.removed_pages.remove(&page);
+                            runtime.dirty_pages.insert(page);
+                            if runtime.page_edits.0.contains_key(&page) {
+                                runtime.interest.load(page);
+                            }
+                        }
+                    } else if runtime.empty_pages.remove(&page) {
+                        runtime.dirty_pages.remove(&page);
+                        runtime.removed_pages.insert(page);
+                        runtime.interest.stale = true;
+                    }
+                }
+            }
+        }
+    }
+    // Dropping a page's edits rebuilds it: from the source, or as air for
+    // a page declared empty.
     if explicit_dirty.all_loaded {
         runtime.page_edits.0.clear();
-        let pages: Vec<_> = runtime.loaded_pages.iter().copied().collect();
+        runtime.interest.stale = true;
+        let pages: Vec<_> = runtime
+            .loaded_pages
+            .iter()
+            .chain(runtime.empty_pages.iter())
+            .copied()
+            .collect();
         runtime.dirty_pages.extend(pages.iter().copied());
         runtime.full_resample_pages.extend(pages.iter().copied());
         explicit_dirty.all_loaded = false;
     }
     for voxel in explicit_dirty.voxels.drain() {
         let page = page_of(voxel);
-        runtime.page_edits.0.remove(&page);
-        if runtime.loaded_pages.contains(&page) {
+        let loaded = runtime.loaded_pages.contains(&page);
+        let empty = runtime.empty_pages.contains(&page);
+        if empty && !loaded {
+            // A page declared empty has no source to resample: the voxel goes
+            // back to air, and the page's other exact edits stay.
+            runtime.page_edits.remove(voxel);
+            runtime.interest.stale = true;
+        } else {
+            runtime.page_edits.0.remove(&page);
+        }
+        if loaded || empty {
             runtime.dirty_pages.insert(page);
             runtime.full_resample_pages.insert(page);
             runtime.dirty_voxels.insert(voxel);
@@ -281,7 +351,12 @@ pub(super) fn ingest_input(
     for (voxel, material) in explicit_dirty.edits.drain() {
         let page = page_of(voxel);
         runtime.page_edits.insert(voxel, material);
-        if runtime.loaded_pages.contains(&page) {
+        // A page declared empty is built as air plus its exact edits, and
+        // its edits are geometry the view lights.
+        if runtime.empty_pages.contains(&page) {
+            runtime.interest.load(page);
+        }
+        if runtime.loaded_pages.contains(&page) || runtime.empty_pages.contains(&page) {
             runtime.dirty_pages.insert(page);
             runtime.dirty_voxels.insert(voxel);
             runtime.urgent_edit = true;
@@ -352,6 +427,11 @@ pub(super) fn start_scene_task(
         let deferred = dirty_pages.split_off(MAX_SAMPLED_PAGES);
         runtime.dirty_pages.extend(deferred);
     }
+    let declared_empty: HashSet<IVec3> = dirty_pages
+        .iter()
+        .copied()
+        .filter(|page| runtime.empty_pages.contains(page))
+        .collect();
     let full_resample: HashSet<IVec3> = dirty_pages
         .iter()
         .copied()
@@ -400,7 +480,9 @@ pub(super) fn start_scene_task(
                 break;
             }
             let origin = page * PAGE_EDGE as i32;
-            let sample = if resample {
+            let sample = if declared_empty.contains(&page) {
+                PageSample::air()
+            } else if resample {
                 source.resample_page(page)
             } else {
                 source.sample_page(page)
@@ -727,9 +809,9 @@ mod tests {
     #[test]
     fn interest_widens_on_load_and_shrinks_only_when_recomputed() {
         let mut interest = Interest::default();
-        let mut loaded = HashSet::new();
+        let mut loaded: HashSet<IVec3> = HashSet::new();
         assert_eq!(
-            interest.regions(&loaded),
+            interest.regions(loaded.iter().copied()),
             None,
             "no declared pages: no bounds"
         );
@@ -739,24 +821,56 @@ mod tests {
         }
         let both = Some((IVec3::new(-2, 0, 4), IVec3::new(7, 3, 5)));
         assert_eq!(
-            interest.regions(&loaded),
+            interest.regions(loaded.iter().copied()),
             both,
             "two 16-voxel regions per page edge"
         );
         loaded.remove(&IVec3::new(3, 1, 2));
         interest.stale = true;
         assert_eq!(
-            interest.regions(&loaded),
+            interest.regions(loaded.iter().copied()),
             both,
             "a stale box is kept until due"
         );
         for _ in 0..Interest::RECOMPUTE_FRAMES {
-            interest.regions(&loaded);
+            interest.regions(loaded.iter().copied());
         }
         assert_eq!(
-            interest.regions(&loaded),
+            interest.regions(loaded.iter().copied()),
             Some((IVec3::new(-2, 0, 4), IVec3::new(-1, 1, 5)))
         );
+    }
+
+    #[test]
+    fn edits_in_declared_empty_pages_widen_the_display_interest() {
+        let mut app = app(true);
+        let mut input = app.world_mut().resource_mut::<VoxelGiInput>();
+        input.page_loaded(IVec3::ZERO);
+        input.pages_empty(IVec3::new(2, 0, 0), IVec3::new(2, 0, 0));
+        app.update();
+        let interest = |app: &mut App| {
+            app.world_mut()
+                .resource_mut::<VoxelGiRuntime>()
+                .interest_regions()
+        };
+        let loaded_only = Some((IVec3::ZERO, IVec3::ONE));
+        assert_eq!(interest(&mut app), loaded_only, "empty space is not lit");
+        // A block placed in the declared page: its region (4, 0, 0) is lit.
+        app.world_mut()
+            .resource_mut::<VoxelGiInput>()
+            .edit_voxel(IVec3::new(65, 1, 1), GiVoxel::solid(2));
+        app.update();
+        let both = Some((IVec3::ZERO, IVec3::new(5, 1, 1)));
+        assert_eq!(interest(&mut app), both);
+        // Withdrawn, the page leaves the interest once it is recomputed.
+        app.world_mut()
+            .resource_mut::<VoxelGiInput>()
+            .pages_unknown(IVec3::new(2, 0, 0), IVec3::new(2, 0, 0));
+        app.update();
+        for _ in 0..Interest::RECOMPUTE_FRAMES {
+            interest(&mut app);
+        }
+        assert_eq!(interest(&mut app), loaded_only);
     }
 
     #[test]
@@ -1014,6 +1128,165 @@ mod tests {
             assert!(runtime.full_resample_pages.contains(&IVec3::ZERO));
             assert!(!runtime.page_edits.0.contains_key(&IVec3::ZERO));
         }
+    }
+
+    #[test]
+    fn declared_empty_pages_are_built_as_air_without_sampling() {
+        use super::super::input::VoxelSource;
+        use bevy::ecs::system::RunSystemOnce;
+        // Every page holds stone, so an air region can only come from the
+        // declaration; sampling a declared page would be a bug.
+        struct Stone;
+        impl VoxelSource for Stone {
+            fn sample_page(&self, page: IVec3) -> PageSample {
+                assert!(page.x >= 2, "sampled declared-empty page {page}");
+                PageSample::uniform(GiVoxel::solid(1))
+            }
+        }
+        let built = |app: &mut App| {
+            app.world_mut().run_system_once(start_scene_task).unwrap();
+            let task = app
+                .world_mut()
+                .resource_mut::<VoxelGiRuntime>()
+                .scene_task
+                .take()
+                .unwrap();
+            let result = bevy::tasks::block_on(task);
+            app.world_mut().resource_mut::<VoxelGiRuntime>().scene = Arc::clone(&result.scene);
+            result.scene
+        };
+        let mut app = app(true);
+        app.insert_resource(VoxelGiSource::new(Stone));
+        let mut input = app.world_mut().resource_mut::<VoxelGiInput>();
+        input.pages_empty(IVec3::ZERO, IVec3::new(1, 0, 0));
+        input.page_loaded(IVec3::new(2, 0, 0));
+        // A loaded page keeps its contents when a box covers it.
+        input.pages_empty(IVec3::new(2, 0, 0), IVec3::new(2, 0, 0));
+        app.update();
+        let scene = built(&mut app);
+        for x in 0..2 {
+            for region in 0..8 {
+                let key =
+                    IVec3::new(x, 0, 0) * 2 + IVec3::new(region & 1, region >> 1 & 1, region >> 2);
+                assert_eq!(scene.regions[&key].uniform_material(), Some(AIR), "{key}");
+            }
+        }
+        assert_ne!(
+            scene.regions[&IVec3::new(4, 0, 0)].uniform_material(),
+            Some(AIR)
+        );
+        // An exact edit inside a declared page shows over its air.
+        app.world_mut()
+            .resource_mut::<VoxelGiInput>()
+            .edit_voxel(IVec3::new(33, 1, 1), GiVoxel::solid(2));
+        app.update();
+        let scene = built(&mut app);
+        assert_ne!(
+            scene.regions[&IVec3::new(2, 0, 0)].uniform_material(),
+            Some(AIR)
+        );
+        assert!(
+            app.world()
+                .resource::<VoxelGiRuntime>()
+                .empty_pages
+                .contains(&IVec3::X)
+        );
+        // Marking a voxel of a declared page drops only its edit, since the
+        // page has no source: other edits stay.
+        app.world_mut()
+            .resource_mut::<VoxelGiInput>()
+            .edit_voxel(IVec3::new(50, 1, 1), GiVoxel::solid(2));
+        app.update();
+        built(&mut app);
+        app.world_mut()
+            .resource_mut::<VoxelGiInput>()
+            .mark_voxel(IVec3::new(50, 1, 1));
+        app.update();
+        let scene = built(&mut app);
+        assert_eq!(
+            scene.regions[&IVec3::new(3, 0, 0)].uniform_material(),
+            Some(AIR)
+        );
+        assert_ne!(
+            scene.regions[&IVec3::new(2, 0, 0)].uniform_material(),
+            Some(AIR)
+        );
+        // Dropping a declared page's edits builds it as air again.
+        let edited = IVec3::new(2, 0, 0);
+        let drops: [fn(&mut VoxelGiInput); 3] = [
+            |input| input.mark_voxel(IVec3::new(33, 1, 1)),
+            |input| input.resample_page(IVec3::X),
+            |input| input.mark_all_loaded(),
+        ];
+        for drop in drops {
+            drop(&mut app.world_mut().resource_mut::<VoxelGiInput>());
+            app.update();
+            let scene = built(&mut app);
+            assert_eq!(scene.regions[&edited].uniform_material(), Some(AIR));
+            app.world_mut()
+                .resource_mut::<VoxelGiInput>()
+                .edit_voxel(IVec3::new(33, 1, 1), GiVoxel::solid(2));
+            app.update();
+            let scene = built(&mut app);
+            assert_ne!(scene.regions[&edited].uniform_material(), Some(AIR));
+        }
+        // Withdrawn: unknown again, so its regions leave the scene.
+        app.world_mut()
+            .resource_mut::<VoxelGiInput>()
+            .pages_unknown(IVec3::ZERO, IVec3::ZERO);
+        app.update();
+        let scene = built(&mut app);
+        assert!(!scene.regions.contains_key(&IVec3::ZERO));
+        assert!(scene.regions.contains_key(&IVec3::new(2, 0, 0)));
+        // Loading a declared page replaces the air with its contents.
+        app.world_mut()
+            .resource_mut::<VoxelGiInput>()
+            .page_loaded(IVec3::new(1, 0, 0));
+        app.update();
+        let runtime = app.world().resource::<VoxelGiRuntime>();
+        assert!(!runtime.empty_pages.contains(&IVec3::new(1, 0, 0)));
+        assert!(runtime.loaded_pages.contains(&IVec3::new(1, 0, 0)));
+    }
+
+    #[test]
+    fn unloading_hands_a_loaded_page_to_a_box_in_either_order() {
+        let mut app = app(true);
+        let page = IVec3::new(3, 0, 0);
+        let state = |app: &App| {
+            let runtime = app.world().resource::<VoxelGiRuntime>();
+            (
+                runtime.loaded_pages.contains(&page),
+                runtime.empty_pages.contains(&page),
+            )
+        };
+        app.world_mut()
+            .resource_mut::<VoxelGiInput>()
+            .page_loaded(page);
+        app.update();
+        assert_eq!(state(&app), (true, false));
+        // Box first, unload second: GI applies the unload first.
+        let mut input = app.world_mut().resource_mut::<VoxelGiInput>();
+        input.pages_empty(page, page);
+        input.page_unloaded(page);
+        app.update();
+        assert_eq!(state(&app), (false, true));
+        // Unloading an empty page makes it unknown.
+        app.world_mut()
+            .resource_mut::<VoxelGiInput>()
+            .page_unloaded(page);
+        app.update();
+        assert_eq!(state(&app), (false, false));
+        // Unload first, box second.
+        app.world_mut()
+            .resource_mut::<VoxelGiInput>()
+            .page_loaded(page);
+        app.update();
+        assert_eq!(state(&app), (true, false));
+        let mut input = app.world_mut().resource_mut::<VoxelGiInput>();
+        input.page_unloaded(page);
+        input.pages_empty(page, page);
+        app.update();
+        assert_eq!(state(&app), (false, true));
     }
 
     #[test]

@@ -79,8 +79,9 @@ whether GI samples or resamples it; a downgraded chunk's retained finer
 data is not traced. BVW's own writes reach GI when it republishes the
 chunk, and `BvwVoxelEdits::set_voxel`'s exact edits apply over it at once.
 A chunk whose sample spacing is not a power of two is sampled voxel by
-voxel. Pages no chunk covers read BVW's world lookup, then the optional
-`GiFallbackVoxel` generator.
+voxel. A page no chunk covers is sampled from BVW's world lookup, then from
+BVW's own generator (`voxel_lookup_delegate`) for the chunk BVW would make
+there, at the level of detail `chunk_lod` gives it.
 
 ## Geometry and traversal
 

@@ -72,8 +72,8 @@ pub(super) fn apply_scene_task(
     {
         runtime.scene_task = None;
         for (page, resample) in std::mem::take(&mut result.deferred) {
-            // Pages unloaded meanwhile stay out.
-            if runtime.loaded_pages.contains(&page) {
+            // Pages unloaded or withdrawn meanwhile stay out.
+            if runtime.loaded_pages.contains(&page) || runtime.empty_pages.contains(&page) {
                 runtime.dirty_pages.insert(page);
                 if resample {
                     runtime.full_resample_pages.insert(page);

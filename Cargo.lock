@@ -2201,7 +2201,7 @@ dependencies = [
 
 [[package]]
 name = "bevy_voxel_gi"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "bevy",
  "bytemuck",
@@ -2213,7 +2213,7 @@ dependencies = [
 
 [[package]]
 name = "bevy_voxel_gi_bvw"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "bevy",
  "bevy_voxel_gi",
@@ -2224,7 +2224,7 @@ dependencies = [
 
 [[package]]
 name = "bevy_voxel_gi_debug"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "bevy",
  "bevy_voxel_gi",
@@ -2232,9 +2232,9 @@ dependencies = [
 
 [[package]]
 name = "bevy_voxel_world"
-version = "0.19.1"
+version = "0.19.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d41b741ed478f0a42e2c13a2f20c1c73c301e34723092804a9f26d365529401d"
+checksum = "789b12e0b1f19fd378199670fe38dc4f110158b6a9c1a5dc6d016c2275e45ca0"
 dependencies = [
  "ahash",
  "bevy",

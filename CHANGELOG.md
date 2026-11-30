@@ -4,6 +4,101 @@ All notable changes to `bevy_voxel_gi`, `bevy_voxel_gi_bvw` and `bevy_voxel_gi_d
 The crates share one version. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.3.0] - 2026-11-30
+
+In 0.3, GI asks for the pages its own light reached, and the
+`bevy_voxel_world` (BVW) connector can follow those requests. Demand was
+unqualified in 0.2, so its API changes. The rest of the core API is
+unchanged. See "Migrating from 0.2" below.
+
+### Changed
+
+- `VoxelGiDemand` lists the undeclared pages that GI's own rays reached,
+  weighted by the light that depended on them. 0.2 ranked every page near
+  the cameras and along the sun columns, buried and empty pages included.
+  Read `requests()` when `generation()` changes. Demand is experimental.
+- `VoxelGiDemand` is opt-in. Insert the resource to have GI rank demand.
+  Without it GI's rays record nothing. With it, open terrain costs about 3%
+  more path tracing, plus up to half a millisecond of CPU four times a
+  second (Apple M4).
+- Demand is a hint. The host decides what to load, how much, when and how
+  far ahead. We recommend following it once the cameras' view has loaded.
+- GI's material looks up each fragment's voxel once for indirect light,
+  sunlight and emission, and ray traversal has one loop shape for every
+  level. On voxel_engine's terrain at 1440p on an Apple M4, the main
+  opaque pass fell from 7.2-7.3 ms to 6.1 ms. That figure chains Metal
+  System Trace measurements taken after each change, not one comparison
+  of 0.2 against 0.3.
+- `bevy_voxel_world` 0.19.3.
+- GI's shaders bind one more storage buffer per stage for demand's tally,
+  with demand on or off. World-cache transport now needs 11 storage
+  buffers per stage.
+
+### Added
+
+- `PageRequest`, also in the prelude, holds a requested `page`, its `need`
+  and the `direction` GI's rays were heading. `need` is a share of GI's
+  traced light, for comparing pages and budgeting.
+  `PageRequest::pages_ahead()` walks the pages past the request along
+  `direction`, for looking ahead. `PageRequest::new` builds one for tests.
+  GI may add fields in a minor release.
+- `VoxelGiInput::pages_empty` declares a box of empty space, and
+  `pages_unknown` withdraws it. GI's rays cross declared space as air, and
+  demand never requests it. A box never overrides a loaded page. GI builds
+  each declared page as eight empty regions, so a box costs in proportion
+  to its volume.
+- `bevy_voxel_gi_bvw`: `VoxelGiBvwPlugin::with_demand()` follows GI's
+  demand. Once BVW has loaded its view, the connector generates the pages
+  GI's light reached that BVW does not keep, from the world's
+  `voxel_lookup_delegate`, within `spawning_distance`. `chunk_fill_hint`
+  looks ahead along each request, and `chunk_lod` sets the level. Use it
+  with BVW's out-of-view unloading as an alternative to
+  `ChunkDespawnStrategy::FarAway`. It is experimental.
+
+### Removed
+
+- `bevy_voxel_gi_bvw::GiFallbackVoxel`. Pages that no chunk covers come
+  from BVW's own generator (`voxel_lookup_delegate`), at the level of
+  detail `chunk_lod` gives them.
+
+### Known limitations
+
+- Opaque diffuse transport only: no colored transmission, no specular GI.
+- The far tier's indirect light flickers more in motion than the per-face
+  tiers' light.
+- Not WebGPU: the view tier needs more storage buffers per stage than
+  WebGPU allows.
+- A change of the loaded world's bounds still copies the top-level field and
+  repacks every region header, and the GPU starts a new buffer generation.
+  Other scene builds cost the change.
+- Demand tallies every GI camera's rays in one table. With cameras a
+  multiple of 32,768 voxels apart in y or z, or 65,536 in x, a request can
+  name a page near the wrong camera.
+- Demand is measured on voxel_engine's fixtures and the lab's `house`, not
+  against a fully loaded reference. On the lab's `house`, `with_demand()`
+  removes about 70% of the relight that out-of-view unloading causes when
+  the camera returns to a view. The settled image is 0.6-1.0% brighter
+  than with every chunk kept, because GI also holds sky and terrain that
+  BVW never spawned.
+- `bevy_voxel_gi_bvw`: without `chunk_fill_hint`, `with_demand()` asks
+  for open sky one page at a time. A page it holds keeps the level of
+  detail it was generated at until a chunk covers it or it leaves reach.
+  With demand, write voxels with `BvwVoxelEdits::set_voxel`, because BVW's
+  own `set_voxel` reaches GI only through a chunk. GI follows BVW's own
+  mesher, so a host's meshing function can draw something else.
+- 0.3 is measured on an Apple M4 (Metal). 0.1 was also tested on an AMD
+  RX 7900 XT (Vulkan, DX12 with DXC).
+
+### Migrating from 0.2
+
+| 0.2 | 0.3 |
+| --- | --- |
+| GI inserts `VoxelGiDemand` | `app.init_resource::<VoxelGiDemand>()` to opt in (the BVW connector's `with_demand()` does it) |
+| `demand.pages(max_priority)`, `priority(page)` | `demand.requests()`, most needed first; re-read when `generation()` changes |
+| `demand.cameras()`, `suns()`, `limit()`, `receiver_radius()` | Gone: GI ranks from its rays, so a host needs none of them |
+| `VoxelGiDemand::new(...)` in tests | `VoxelGiDemand::from_requests(generation, [PageRequest::new(page, need, direction)])` |
+| `impl GiFallbackVoxel for MyWorld` (BVW) | Delete it: the connector uses the world's `voxel_lookup_delegate` |
+
 ## [0.2.0] - 2026-11-16
 
 ### Changed

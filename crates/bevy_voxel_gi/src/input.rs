@@ -20,11 +20,17 @@ pub struct VoxelGiInput {
     pub(super) edits: HashMap<IVec3, u16>,
     pub(super) complete_edit_tracking: bool,
     pub(super) all_loaded: bool,
+    /// Inclusive page boxes declared empty (`true`) or unknown again.
+    pub(super) emptiness: Vec<(IVec3, IVec3, bool)>,
 }
 
 impl VoxelGiInput {
     pub(super) fn is_idle(&self) -> bool {
-        self.pages.is_empty() && self.voxels.is_empty() && self.edits.is_empty() && !self.all_loaded
+        self.pages.is_empty()
+            && self.voxels.is_empty()
+            && self.edits.is_empty()
+            && !self.all_loaded
+            && self.emptiness.is_empty()
     }
 }
 
@@ -63,7 +69,38 @@ impl VoxelGiInput {
         self.pages.push((page, PageEvent::Changed));
     }
 
-    /// A page was unloaded: its geometry and receivers leave GI.
+    /// Every page in the inclusive box (page coordinates) holds nothing.
+    ///
+    /// GI's demand never asks for empty space, and treats it as space light
+    /// crosses. Declare what you have proven empty: chunks that generated
+    /// empty, or open space your generator knows about near your geometry.
+    /// GI builds each declared page as it builds a loaded page of air,
+    /// without sampling your source. Each page costs eight empty regions on
+    /// the CPU and GPU, and every page widens the bounds GI traces in, so a
+    /// box costs in proportion to its volume. Declare the space light
+    /// crosses near your world, not the whole sky.
+    ///
+    /// A box never overrides a loaded page: pages declared with
+    /// [`Self::page_loaded`] keep their contents, so a coarse box may cover
+    /// exact geometry. To declare a loaded page empty, unload it first.
+    /// GI applies a frame's page calls before its boxes, so
+    /// `page_unloaded(page)` and `pages_empty(page, page)` in the same frame
+    /// hand the page over in either order. A page loaded later is no longer
+    /// empty. [`Self::pages_unknown`] and [`Self::page_unloaded`] withdraw
+    /// the declaration.
+    pub fn pages_empty(&mut self, min: IVec3, max: IVec3) {
+        self.emptiness.push((min.min(max), min.max(max), true));
+    }
+
+    /// Withdraws [`Self::pages_empty`] for the inclusive box: GI no longer
+    /// knows what the pages hold.
+    pub fn pages_unknown(&mut self, min: IVec3, max: IVec3) {
+        self.emptiness.push((min.min(max), min.max(max), false));
+    }
+
+    /// A page was unloaded: its geometry and receivers leave GI, and GI no
+    /// longer knows what it holds. It also withdraws a
+    /// [`Self::pages_empty`] declaration for the page.
     pub fn page_unloaded(&mut self, page: IVec3) {
         self.pages.push((page, PageEvent::Unloaded));
     }
@@ -95,7 +132,9 @@ impl VoxelGiInput {
     /// Requests an authoritative resample of the voxel's page.
     ///
     /// This discards the previous edit overlay for the page. Include earlier
-    /// edits in the source if they should survive the resample.
+    /// edits in the source if they should survive the resample. A page
+    /// declared with [`Self::pages_empty`] has no source: the voxel goes back
+    /// to air, and the page's other exact edits stay.
     pub fn mark_voxel(&mut self, voxel: IVec3) {
         // A later untracked write supersedes an earlier exact value, including
         // when both notifications arrive before GI drains this frame.

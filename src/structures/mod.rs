@@ -139,6 +139,7 @@ impl StructureLayer {
         }
     }
 
+    #[cfg(test)]
     pub fn sample(&self, p: IVec3) -> VoxelOp {
         let bucket = p.div_euclid(IVec3::splat(self.edge));
         self.buckets.get(&bucket).map_or(VoxelOp::Keep, |indices| {

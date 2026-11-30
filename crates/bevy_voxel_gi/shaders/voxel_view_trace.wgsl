@@ -66,6 +66,8 @@ fn trace_view_paths(@builtin(global_invocation_id) id: vec3<u32>) {
     record.known = select(1u, 0u, sample.continuation.unknown);
     record.continuation = sample.continuation.energy.value.rgb;
     record.hit_material = hit.material;
+    // The receiver's own light counts at full weight for demand.
+    demand_weight = 1.0;
     record.direct = direct_at(receiver.surface, normal).value.rgb;
     record.stream = stream;
     paths[id.x] = record;
@@ -135,6 +137,8 @@ fn advance_view_path(index: u32) {
         record.face = receiver.face;
         record.direction = hemisphere(normal, sample_1d(stream, sequence, 0u), sample_1d(stream, sequence, 1u));
         record.proposal_pdf = cosine_pdf(normal, record.direction);
+        // The receiver's own light counts at full weight for demand.
+        demand_weight = 1.0;
         record.emitter = sample_emitter(receiver.surface, normal, stream, sequence, 0u).value.rgb;
         record.direct = direct_at(receiver.surface, normal).value.rgb;
         record.stream = stream;
