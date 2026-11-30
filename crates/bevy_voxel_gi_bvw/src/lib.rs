@@ -554,7 +554,10 @@ where
                 generated_page(
                     ChunkKey::containing_chunk(page, level),
                     page,
-                    self.config.chunk_meshing_shape(level),
+                    Shapes {
+                        mesh: self.config.chunk_meshing_shape(level),
+                        data: self.config.chunk_data_shape(level),
+                    },
                     &*self.voxels,
                     &self.generator,
                 )
@@ -574,27 +577,55 @@ fn generation_level<C: VoxelWorldConfig>(config: &C, page: IVec3, cameras: &[Vec
         .min(MAX_GI_LOD)
 }
 
+/// A chunk's mesh and data shapes at its level of detail.
+#[derive(Clone, Copy)]
+struct Shapes {
+    mesh: UVec3,
+    data: UVec3,
+}
+
 /// A page no published chunk covers, as BVW would generate the chunk `key`
-/// over it and mesh it at `shape`: the world's lookup (BVW's writes and fill
-/// hints) first, then the generator, which BVW makes per chunk.
+/// over it and draw it: each voxel is the data voxel BVW's mesher draws
+/// there, from the world's lookup (BVW's writes and fill hints) first, then
+/// the generator, which BVW makes per chunk.
 fn generated_page(
     key: ChunkKey,
     page: IVec3,
-    shape: UVec3,
+    shapes: Shapes,
     voxels: &dyn Fn(IVec3) -> WorldVoxel<u8>,
     generator: &VoxelLookupDelegate<u8>,
 ) -> PageSample {
     let lookup = std::cell::RefCell::new(generator(key.position, key.lod_level, None));
     let at = |position| {
+        let Some(position) = drawn_position(key, position, shapes) else {
+            return GiVoxel::AIR;
+        };
         solid(match voxels(position) {
             WorldVoxel::Unset => lookup.borrow_mut()(position, None),
             voxel => voxel,
         })
     };
-    match sample_spacing(key, shape) {
+    match sample_spacing(key, shapes.mesh) {
         Some(spacing) => coarse_page(page, spacing.min(CHUNK), at),
         None => dense_page(page, at),
     }
+}
+
+/// Where BVW generates the data voxel its mesher draws at `position` in the
+/// chunk `key`: data voxel `c` along an axis sits `floor((c - 1) * spacing)`
+/// voxels from the chunk's origin, as BVW's chunk generation places it.
+/// `None` outside the chunk's padded data.
+fn drawn_position(key: ChunkKey, position: IVec3, shapes: Shapes) -> Option<IVec3> {
+    let origin = key.min_voxel();
+    let extent = key.voxel_extent();
+    let mut drawn = origin;
+    for axis in 0..3 {
+        let (mesh, data) = (shapes.mesh[axis], shapes.data[axis]);
+        let index = drawn_coordinate(position[axis] - origin[axis], extent, mesh, data)?;
+        let spacing = extent as f32 / data.saturating_sub(2).max(1) as f32;
+        drawn[axis] += ((index as f32 - 1.0) * spacing).floor() as i32;
+    }
+    Some(drawn)
 }
 
 const CHUNK: u32 = bevy_voxel_gi::VOXEL_GI_PAGE_EDGE;
@@ -1084,11 +1115,14 @@ mod tests {
                 .push((position, lod, previous.is_none()));
             Box::new(|p, _| WorldVoxel::Solid(p.x.rem_euclid(200) as u8))
         });
-        let shape = UVec3::splat(34);
+        let shapes = Shapes {
+            mesh: UVec3::splat(34),
+            data: UVec3::splat(34),
+        };
         let page = generated_page(
             ChunkKey::new(IVec3::ZERO, 0),
             IVec3::ZERO,
-            shape,
+            shapes,
             &voxels,
             &generator,
         );
@@ -1107,7 +1141,7 @@ mod tests {
         let page = generated_page(
             ChunkKey::containing_chunk(IVec3::new(5, 1, 2), 2),
             IVec3::new(5, 1, 2),
-            shape,
+            shapes,
             &voxels,
             &generator,
         );
@@ -1120,6 +1154,42 @@ mod tests {
             *made.lock().unwrap(),
             [(IVec3::ZERO, 0, true), (IVec3::new(4, 0, 0), 2, true)],
             "one generator per page, for the chunk BVW would make there"
+        );
+    }
+
+    #[test]
+    fn generated_pages_draw_the_data_voxel_bvws_mesher_draws() {
+        // Full-resolution data (34³) drawn by a half-resolution mesh (18³):
+        // the mesher draws each cell's nearest data voxel, which is not
+        // always the voxel at the cell's corner.
+        let shapes = Shapes {
+            mesh: UVec3::splat(18),
+            data: UVec3::splat(34),
+        };
+        let key = ChunkKey::new(IVec3::ZERO, 0);
+        let column = |p: IVec3| {
+            if p.x == 31 {
+                WorldVoxel::Solid(1)
+            } else {
+                WorldVoxel::Air
+            }
+        };
+        let generator: VoxelLookupDelegate<u8> =
+            Box::new(move |_, _, _| Box::new(move |p, _| column(p)));
+        let page = generated_page(key, IVec3::ZERO, shapes, &|_| WorldVoxel::Unset, &generator);
+        // What a published chunk of the same data draws.
+        let drawn = |p: IVec3| {
+            let axis = |i: usize| drawn_coordinate(p[i], 32, 18, 34);
+            let index = UVec3::new(axis(0).unwrap(), axis(1).unwrap(), axis(2).unwrap());
+            column(index.as_ivec3() - IVec3::ONE)
+        };
+        for x in 0..32 {
+            let p = IVec3::new(x, 3, 5);
+            assert_eq!(stored_voxel(&page, p.as_uvec3()), drawn(p), "{p}");
+        }
+        assert_eq!(
+            stored_voxel(&page, UVec3::new(30, 3, 5)),
+            WorldVoxel::Solid(1)
         );
     }
 
