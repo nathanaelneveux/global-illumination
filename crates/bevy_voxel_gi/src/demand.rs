@@ -213,10 +213,11 @@ pub(super) fn update(
 ///
 /// Looking ahead is the host's job too. Light that reaches an empty page
 /// carries on to the next, so the next requests will likely lie further
-/// along each request's [`direction`](PageRequest::direction); a host can
-/// load or query ahead along it with whatever its own world offers (cheap
-/// emptiness checks, coarse levels, generator bounds). Hosts that keep
-/// everything nearby loaded can ignore demand.
+/// along each request's [`direction`](PageRequest::direction).
+/// [`PageRequest::pages_ahead`] walks those pages, and a host checks them
+/// with whatever its own world offers (cheap emptiness checks, coarse
+/// levels, generator bounds). Hosts that keep everything nearby loaded can
+/// ignore demand.
 #[derive(Resource, Clone, Debug, Default, PartialEq)]
 pub struct VoxelGiDemand(Arc<Ranking>);
 
@@ -227,7 +228,11 @@ struct Ranking {
 }
 
 /// An undeclared page GI would use, and its need.
+///
+/// GI may add fields in a minor release. Build one with
+/// [`PageRequest::new`].
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct PageRequest {
     /// Page coordinates (world voxels divided by 32, rounded down).
     pub page: IVec3,
@@ -244,6 +249,49 @@ pub struct PageRequest {
     /// completely). For looking ahead: if the page turns out empty, the
     /// next requests will likely lie further along it.
     pub direction: Vec3,
+}
+
+impl PageRequest {
+    /// A request, for hosts' tests (see [`VoxelGiDemand::from_requests`]).
+    pub fn new(page: IVec3, need: f32, direction: Vec3) -> Self {
+        Self {
+            page,
+            need,
+            direction,
+        }
+    }
+
+    /// The pages past [`page`](Self::page) along
+    /// [`direction`](Self::direction), nearest first: each page a ray from
+    /// the centre of `page` passes through, in the order it enters them.
+    /// Empty when `direction` is zero or not finite. Otherwise it never
+    /// ends, so take as many as your lookahead can afford.
+    pub fn pages_ahead(&self) -> impl Iterator<Item = IVec3> + use<> {
+        let direction = if self.direction.is_finite() {
+            self.direction
+        } else {
+            Vec3::ZERO
+        };
+        let step = IVec3::from_array(
+            direction
+                .to_array()
+                .map(|d| (d > 0.0) as i32 - (d < 0.0) as i32),
+        );
+        // Distance along the ray to the next page boundary on each axis,
+        // and between boundaries; infinite on an axis the ray never steps.
+        let delta = direction.abs().recip();
+        let mut boundary = delta * 0.5;
+        let mut page = self.page;
+        std::iter::from_fn(move || {
+            if step == IVec3::ZERO {
+                return None;
+            }
+            let axis = boundary.min_position();
+            page[axis] += step[axis];
+            boundary[axis] += delta[axis];
+            Some(page)
+        })
+    }
 }
 
 impl VoxelGiDemand {
@@ -274,6 +322,44 @@ mod tests {
     fn key(page: IVec3) -> u32 {
         let page = page.as_uvec3();
         0x8000_0000 | (page.x & 2047) | ((page.y & 1023) << 11) | ((page.z & 1023) << 21)
+    }
+
+    #[test]
+    fn pages_ahead_are_the_pages_a_ray_crosses_past_the_request() {
+        let ahead = |page, direction| {
+            PageRequest::new(page, 0.01, direction)
+                .pages_ahead()
+                .take(4)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ahead(IVec3::ZERO, Vec3::ZERO), []);
+        assert_eq!(ahead(IVec3::ZERO, Vec3::NAN), []);
+        assert_eq!(
+            ahead(IVec3::new(5, 0, -2), Vec3::NEG_Y),
+            (1..5).map(|y| IVec3::new(5, -y, -2)).collect::<Vec<_>>()
+        );
+        // Slope one half: two pages along x for each along y.
+        assert_eq!(
+            ahead(IVec3::ZERO, Vec3::new(1.0, 0.5, 0.0).normalize()),
+            [
+                IVec3::X,
+                IVec3::new(1, 1, 0),
+                IVec3::new(2, 1, 0),
+                IVec3::new(3, 1, 0)
+            ]
+        );
+        // Each step crosses one face, so no page is skipped.
+        let walk: Vec<_> = PageRequest::new(IVec3::ZERO, 0.01, Vec3::new(-0.3, 0.8, 0.52))
+            .pages_ahead()
+            .take(64)
+            .collect();
+        for pair in std::iter::once(IVec3::ZERO)
+            .chain(walk.iter().copied())
+            .collect::<Vec<_>>()
+            .windows(2)
+        {
+            assert_eq!((pair[1] - pair[0]).abs().element_sum(), 1, "{pair:?}");
+        }
     }
 
     #[test]

@@ -339,7 +339,7 @@ impl<C> PageCoverage<C> {
     ) -> bool {
         let mut told = false;
         for request in requests {
-            for page in pages_along(request.page, request.direction) {
+            for page in std::iter::once(request.page).chain(request.pages_ahead()) {
                 if !(reach.within)(page) || self.pages.contains_key(&page) || (reach.spawned)(page)
                 {
                     break;
@@ -388,32 +388,6 @@ impl<C> PageCoverage<C> {
         }
         told
     }
-}
-
-/// The pages a ray from `start`'s centre along `direction` passes through,
-/// `start` first; only `start` for a zero direction. Unbounded otherwise.
-fn pages_along(start: IVec3, direction: Vec3) -> impl Iterator<Item = IVec3> {
-    let direction = if direction.is_finite() {
-        direction
-    } else {
-        Vec3::ZERO
-    };
-    let step = IVec3::from_array(
-        direction
-            .to_array()
-            .map(|d| (d > 0.0) as i32 - (d < 0.0) as i32),
-    );
-    let delta = direction.abs().recip();
-    std::iter::successors(Some((start, delta * 0.5)), move |&(page, mut next)| {
-        (step != IVec3::ZERO).then(|| {
-            let axis = (0..3).min_by(|&a, &b| next[a].total_cmp(&next[b])).unwrap();
-            let mut page = page;
-            page[axis] += step[axis];
-            next[axis] += delta[axis];
-            (page, next)
-        })
-    })
-    .map(|(page, _)| page)
 }
 
 /// BVW's chunk distance from a camera's level-0 chunk, squared, measured as
@@ -1165,36 +1139,7 @@ mod tests {
     }
 
     fn request(page: IVec3, direction: Vec3) -> PageRequest {
-        PageRequest {
-            page,
-            need: 0.01,
-            direction,
-        }
-    }
-
-    #[test]
-    fn lookahead_walks_the_pages_a_ray_crosses() {
-        let walk = |direction| {
-            pages_along(IVec3::ZERO, direction)
-                .take(5)
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(walk(Vec3::ZERO), [IVec3::ZERO]);
-        assert_eq!(
-            walk(Vec3::NEG_Y),
-            (0..5).map(|y| IVec3::new(0, -y, 0)).collect::<Vec<_>>()
-        );
-        assert_eq!(
-            walk(Vec3::new(1.0, 0.5, 0.0).normalize()),
-            [
-                IVec3::ZERO,
-                IVec3::X,
-                IVec3::new(1, 1, 0),
-                IVec3::new(2, 1, 0),
-                IVec3::new(3, 1, 0)
-            ]
-        );
-        assert_eq!(walk(Vec3::NAN), [IVec3::ZERO]);
+        PageRequest::new(page, 0.01, direction)
     }
 
     #[test]
