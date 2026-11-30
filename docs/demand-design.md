@@ -592,6 +592,16 @@ cadence p99 27.7 ms both, peak 1,034 and 1,021 MB. Against `view`'s
 `FarAway`'s 0.0035. On `house`, which has little far tier, the fixes do not
 change what is loaded. Runs: `target/bvw-demand/review.list`.
 
+Rerun at `ba8205c`, after the second external review's fixes (rays from
+a face on the declared edge tally the page beyond, `6d77380`; `mark_voxel`
+in a declared-empty page, `5be58ee`; a cleared tally when demand
+restarts, `736f08a`), demand arm only, two runs: GI geometry 2,456,320
+bytes (1.5 KB more: pages past the declared edge are now requested),
+return 0.0125 and 0.0109, turned 0.0137 and 0.0138, settled against
+`base` 0.0123–0.0140, cadence p99 27.6 and 27.8 ms. The settled image is
+0.6–1.0% brighter than `base` (display luminance ratio 1.006–1.010; the
+first rerun's was 1.006–1.009). Runs: `target/bvw-demand/review2.list`.
+
 Open: fill hints for the lab's sky would declare that open space empty in
 one round (and also change how BVW spawns there); a `FarAway` plus demand
 arm would separate the extra pages' effect on the settled image from the

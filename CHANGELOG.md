@@ -77,7 +77,7 @@ unchanged. See "Migrating from 0.2" below.
 - Demand is measured on voxel_engine's fixtures and the lab's `house`, not
   against a fully loaded reference. On the lab's `house`, `with_demand()`
   removes about 70% of the relight that out-of-view unloading causes when
-  the camera returns to a view. The settled image is about 0.6% brighter
+  the camera returns to a view. The settled image is 0.6-1.0% brighter
   than with every chunk kept, because GI also holds sky and terrain that
   BVW never spawned.
 - `bevy_voxel_gi_bvw`: without `chunk_fill_hint`, `with_demand()` asks
