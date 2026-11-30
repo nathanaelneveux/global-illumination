@@ -264,14 +264,13 @@ impl PageRequest {
     /// The pages past [`page`](Self::page) along
     /// [`direction`](Self::direction), nearest first: each page a ray from
     /// the centre of `page` passes through, in the order it enters them.
-    /// Empty when `direction` is zero or not finite. Otherwise it never
+    /// Empty when `direction` is zero or cannot be normalized (not
+    /// finite, or too small or large to square). Otherwise it never
     /// ends, so take as many as your lookahead can afford.
     pub fn pages_ahead(&self) -> impl Iterator<Item = IVec3> + use<> {
-        let direction = if self.direction.is_finite() {
-            self.direction
-        } else {
-            Vec3::ZERO
-        };
+        // Normalized, some axis steps a finite distance. A direction that
+        // cannot be normalized walks nowhere.
+        let direction = self.direction.normalize_or_zero();
         let step = IVec3::from_array(
             direction
                 .to_array()
@@ -334,6 +333,12 @@ mod tests {
         };
         assert_eq!(ahead(IVec3::ZERO, Vec3::ZERO), []);
         assert_eq!(ahead(IVec3::ZERO, Vec3::NAN), []);
+        assert_eq!(ahead(IVec3::ZERO, Vec3::new(0.0, 1e-39, 0.0)), []);
+        // Any length: a host's direction need not be unit length.
+        assert_eq!(
+            ahead(IVec3::ZERO, Vec3::new(0.0, 0.0, 3.0)),
+            (1..5).map(|z| IVec3::new(0, 0, z)).collect::<Vec<_>>()
+        );
         assert_eq!(
             ahead(IVec3::new(5, 0, -2), Vec3::NEG_Y),
             (1..5).map(|y| IVec3::new(5, -y, -2)).collect::<Vec<_>>()
