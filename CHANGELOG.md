@@ -6,17 +6,17 @@ The crates share one version. The format follows
 
 ## [Unreleased]
 
-0.3 makes demand useful: GI asks for the pages its own light reached, and
-the `bevy_voxel_world` connector can follow it. Demand was unqualified in
-0.2, so its API changes. The rest of the core API is unchanged. See
-"Migrating from 0.2" below.
+In 0.3, GI asks for the pages its own light reached, and the
+`bevy_voxel_world` (BVW) connector can follow those requests. Demand was
+unqualified in 0.2, so its API changes. The rest of the core API is
+unchanged. See "Migrating from 0.2" below.
 
 ### Changed
 
 - `VoxelGiDemand` lists the undeclared pages that GI's own rays reached,
   weighted by the light that depended on them. 0.2 ranked every page near
   the cameras and along the sun columns, buried and empty pages included.
-  Read `requests()` when `generation()` changes. Experimental.
+  Read `requests()` when `generation()` changes. Demand is experimental.
 - `VoxelGiDemand` is opt-in. Insert the resource to have GI rank demand.
   Without it GI's rays record nothing. With it, open terrain costs about 3%
   more path tracing, plus up to half a millisecond of CPU four times a
@@ -25,32 +25,34 @@ the `bevy_voxel_world` connector can follow it. Demand was unqualified in
   far ahead. We recommend following it once the cameras' view has loaded.
 - GI's material looks up each fragment's voxel once for indirect light,
   sunlight and emission, and ray traversal has one loop shape for every
-  level. On voxel_engine's terrain at 1440p (Apple M4, Metal System
-  Trace, measured in steps), the main opaque pass fell from 7.2-7.3 ms to
-  6.1 ms over these changes.
+  level. On voxel_engine's terrain at 1440p on an Apple M4, the main
+  opaque pass fell from 7.2-7.3 ms to 6.1 ms, measured with Metal System
+  Trace after each change.
 - `bevy_voxel_world` 0.19.3.
-- GI's shaders bind one more storage buffer per stage (demand's tally),
-  with demand on or off. World-cache transport now needs 11.
+- GI's shaders bind one more storage buffer per stage for demand's tally,
+  with demand on or off. World-cache transport now needs 11 storage
+  buffers per stage.
 
 ### Added
 
-- `PageRequest`: a requested `page`, its `need` (a share of GI's traced
-  light, for comparing pages and budgeting) and the `direction` GI's rays
-  were heading. `PageRequest::pages_ahead()` walks the pages past the
-  request along that direction, for looking ahead. `PageRequest::new`
-  builds one for tests. GI may add fields in a minor release.
-- `VoxelGiInput::pages_empty` and `pages_unknown`: declare boxes of empty
-  space, and withdraw them. GI's rays cross declared space as air, and
-  demand never requests it. A box never overrides a loaded page, and costs
-  in proportion to its volume (each page is built as eight empty
-  regions).
+- `PageRequest` holds a requested `page`, its `need` and the `direction`
+  GI's rays were heading. `need` is a share of GI's traced light, for
+  comparing pages and budgeting. `PageRequest::pages_ahead()` walks the
+  pages past the request along `direction`, for looking ahead.
+  `PageRequest::new` builds one for tests. GI may add fields in a minor
+  release.
+- `VoxelGiInput::pages_empty` declares a box of empty space, and
+  `pages_unknown` withdraws it. GI's rays cross declared space as air, and
+  demand never requests it. A box never overrides a loaded page. GI builds
+  each declared page as eight empty regions, so a box costs in proportion
+  to its volume.
 - `bevy_voxel_gi_bvw`: `VoxelGiBvwPlugin::with_demand()` follows GI's
   demand. Once BVW has loaded its view, the connector generates the pages
   GI's light reached that BVW does not keep, from the world's
   `voxel_lookup_delegate`, within `spawning_distance`. `chunk_fill_hint`
   looks ahead along each request, and `chunk_lod` sets the level. Use it
   with BVW's out-of-view unloading as an alternative to
-  `ChunkDespawnStrategy::FarAway`. Experimental.
+  `ChunkDespawnStrategy::FarAway`. It is experimental.
 
 ### Removed
 
@@ -61,8 +63,8 @@ the `bevy_voxel_world` connector can follow it. Demand was unqualified in
 ### Known limitations
 
 - Opaque diffuse transport only: no colored transmission, no specular GI.
-- The far tier's indirect light flickers somewhat more in motion than the
-  per-face tiers'.
+- The far tier's indirect light flickers more in motion than the per-face
+  tiers' light.
 - Not WebGPU: the view tier needs more storage buffers per stage than
   WebGPU allows.
 - A change of the loaded world's bounds still copies the top-level field and

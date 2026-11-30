@@ -228,19 +228,19 @@ visibility, draws a ray-traced far field and is heading for co-op, ships and
 planets. Its GI adapter and notes point at these gaps. Each is general: any
 streaming or ray-traced host meets it.
 
-- **Geometry demand: from GI's own rays (0.3).** The 0.2
-  ranking (distance from the cameras, sun shadow columns) was reasoned and
+- **Geometry demand from GI's own rays (0.3).** The 0.2 ranking, by
+  distance from the cameras and along sun shadow columns, was reasoned and
   never qualified. 0.3 replaced it with the undeclared pages GI's rays
-  reached, weighted by the light that depended on them, each with the
-  rays' heading for lookahead. Demand is opt-in and a hint: pacing and
-  lookahead are the host's. The engine follows it through its ambient
-  lane, and the BVW connector through `with_demand()`, which generates
-  the requested pages from BVW's generator. Design and measurements:
-  [demand design](demand-design.md). Open: accuracy against a fully
-  loaded reference.
-- **Unknown is not empty (0.3: declared emptiness).** Undeclared pages
+  reached, weighted by the light that depended on them. Each request
+  carries the rays' heading for lookahead. Demand is opt-in and a hint,
+  and the host paces it and looks ahead. The engine follows it through its
+  ambient lane. The BVW connector follows it through `with_demand()`,
+  which generates the requested pages from BVW's generator. The
+  [demand design](demand-design.md) has the design and measurements.
+  Accuracy against a fully loaded reference is still open.
+- **Unknown is not empty (declared emptiness in 0.3).** Undeclared pages
   are unknown. A ray that crosses unknown space toward declared geometry
-  is dropped, and one with nothing declared beyond it counts as sky.
+  is dropped, and a ray with nothing declared beyond it counts as sky.
   `VoxelGiInput::pages_empty` declares space the host knows is empty, and
   rays cross it as air. What unknown space should contribute at the edge
   of a loaded world is still open.

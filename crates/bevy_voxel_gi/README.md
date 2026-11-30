@@ -149,8 +149,8 @@ Tell GI whenever the world changes:
 
 ### Choosing what to load
 
-GI lights the pages you declare. Space you haven't declared is unknown: a
-ray that crosses it toward declared geometry is dropped, and one with
+GI lights the pages you declare. Space you haven't declared is unknown. A
+ray that crosses it toward declared geometry is dropped, and a ray with
 nothing declared beyond it counts as sky. Declare space you know is empty
 with `VoxelGiInput::pages_empty`, and GI crosses it as air. A box never
 overrides a loaded page, so unload a page before you declare it empty.
@@ -161,10 +161,11 @@ stops casting shadows. Insert `VoxelGiDemand` and GI lists the undeclared
 pages its rays reached, most needed first. The list is a hint for where
 loading would change the light. Once what the camera sees has loaded, load
 the requests in that order as far as your budget allows, and declare those
-that turn out empty. Each `PageRequest` carries the way GI's rays were
-heading, and `pages_ahead()` walks the pages past it, for looking ahead
-with whatever your engine offers. If you keep everything near the camera
-loaded and declared, leave demand out: GI then spends nothing on it.
+that turn out empty. Each `PageRequest` carries the direction GI's rays
+were heading. `pages_ahead()` walks the pages past the request along it,
+so you can check them with whatever your engine offers. If you keep
+everything near the camera loaded and declared, leave demand out, and GI
+spends nothing on it.
 
 To watch an edit change the light, run the
 [`edits` example](https://github.com/nathanaelneveux/global-illumination/blob/HEAD/crates/bevy_voxel_gi/examples/edits.rs):
