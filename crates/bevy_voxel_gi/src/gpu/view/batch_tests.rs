@@ -72,7 +72,7 @@ fn native_view_batches_preserve_raw_prefixes_and_pending_tails() {
                 device,
                 queue,
                 &crate::gpu::std430(&vec![Control {
-                    history: UVec4::new(0, 0, 0, 1),
+                    history: UVec4::ZERO,
                     ..default()
                 }]),
             )

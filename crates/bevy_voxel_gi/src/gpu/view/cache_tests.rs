@@ -298,7 +298,7 @@ fn native_new_face_bootstrap_is_weak_and_does_not_restart_sampling() {
     let mask = f.camera.history[0].hash.capacity as u32 / 4 - 1;
     let mut control = Control {
         grid: UVec4::new(1, 1, 1, mask),
-        history: UVec4::new(1, mask, 1, 1),
+        history: UVec4::new(1, mask, 1, 0),
         cache: UVec4::new(cache.epoch, 100, 0, 0),
         ..default()
     };
@@ -497,11 +497,6 @@ fn native_two_way_cache_reserved_paths_match_furnace_energy() {
     let mut e = vec![0u32; 16];
     e[13] = 4;
     f.set_estimate(&e);
-    f.gpu.context.queue.write_buffer(
-        &f.camera.control.buffer,
-        super::CONTROL_VIEW_FIRST_OFFSET,
-        &1u32.to_le_bytes(),
-    );
     f.wave(32, 3);
     // Bound command-buffer size, as the runtime does with per-frame submits.
     // Thousands of Metal compute encoders in one submit can lose the device.
@@ -785,18 +780,16 @@ fn native_two_way_cache_rejects_stale_writes_and_obeys_retention() {
 }
 
 #[test]
-fn control_offsets_used_by_native_tests_match_the_encoded_layout() {
+fn the_epoch_offset_used_by_native_tests_matches_the_encoded_layout() {
     let bytes = crate::gpu::std430(&vec![Control {
-        history: UVec4::new(0, 0, 0, 0xdead),
         cache: UVec4::new(0xbeef, 0, 0, 0),
         ..default()
     }]);
-    let word = |offset: u64| {
-        let at = offset as usize;
-        u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap())
-    };
-    assert_eq!(word(super::CONTROL_VIEW_FIRST_OFFSET), 0xdead);
-    assert_eq!(word(super::CONTROL_EPOCH_OFFSET), 0xbeef);
+    let at = super::CONTROL_EPOCH_OFFSET as usize;
+    assert_eq!(
+        u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()),
+        0xbeef
+    );
 }
 
 #[test]

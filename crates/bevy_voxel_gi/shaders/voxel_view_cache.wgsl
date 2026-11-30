@@ -81,8 +81,7 @@ fn load_shared_face(index: u32, receiver: ViewReceiver) {
     let ordinal = (rank + owner_count - wave.range.x % max(owner_count, 1u)) % max(owner_count, 1u);
     var visits = 0u;
     if ordinal < min(owner_count, wave.range.y) && wave.range.z > 0u {
-        visits = min(select(1u, 32u, view.history.w != 0u),
-            (wave.range.y - ordinal + owner_count - 1u) / owner_count);
+        visits = min(32u, (wave.range.y - ordinal + owner_count - 1u) / owner_count);
     }
     let first = max(next, estimate.identity.x);
     // Reserve attempts, not completed energy. A pending tail already owns its

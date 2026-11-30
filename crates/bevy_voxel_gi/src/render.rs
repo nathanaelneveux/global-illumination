@@ -4,7 +4,7 @@ use bevy::prelude::*;
 use bevy::render::RenderSystems;
 use bevy::render::extract_resource::{ExtractResource, ExtractResourcePlugin};
 use bevy::render::render_asset::{RenderAssets, prepare_assets};
-use bevy::render::render_resource::{Buffer, ShaderType};
+use bevy::render::render_resource::{Buffer, BufferUsages, ShaderType};
 use bevy::render::storage::{GpuShaderBuffer, ShaderBuffer};
 use bevy::render::{Render, RenderApp};
 
@@ -263,15 +263,12 @@ pub fn install_render_assets(app: &mut App) {
         .world_mut()
         .resource_mut::<Assets<ShaderBuffer>>()
         .add(ShaderBuffer::from(vec![UVec4::ZERO; 4]));
+    let mut far = ShaderBuffer::with_size(super::gpu::view::DISPLAY_BYTES, default());
+    far.buffer_usage = BufferUsages::STORAGE | BufferUsages::COPY_DST | BufferUsages::COPY_SRC;
     let far = app
         .world_mut()
         .resource_mut::<Assets<ShaderBuffer>>()
-        .add(ShaderBuffer::from(vec![
-            UVec4::ZERO;
-            super::gpu::view::EMPTY_OUTPUT_BYTES
-                as usize
-                / 16
-        ]));
+        .add(far);
     let far_pixels =
         app.world_mut()
             .resource_mut::<Assets<ShaderBuffer>>()

@@ -6,13 +6,13 @@
 struct ViewControl {
     world_from_clip: mat4x4<f32>,
     clip_from_world: mat4x4<f32>,
-    camera: vec4<f32>, // xyz camera, w inner overlap distance
+    camera: vec4<f32>, // xyz camera, w unused
     viewport: vec4<u32>, // xy origin, zw full-resolution dimensions
     grid: vec4<u32>, // xy reduced dimensions, z count, w hash mask
-    history: vec4<u32>, // previous grid count, previous hash mask, frame, view-first
+    history: vec4<u32>, // previous grid count, previous hash mask, frame, unused
     display: vec4<f32>, // evidence goal, strength, temporal blend, measured retention
     cache: vec4<u32>, // writable epoch, worker-clock milliseconds, enabled, reserved
-    discovery: vec4<u32>, // stationary, compatible previous viewport/overlap/MSAA; reserved
+    discovery: vec4<u32>, // stationary, compatible previous viewport/MSAA; reserved
     pixel_axis: vec4<f32>, // far tier (voxel_view_pixels.wgsl): view forward, pixels per unit at depth 1
     pixel_grid: vec4<u32>, // cells x, y, pixels per cell side, enabled (bit 0) and measure (bits 1-2)
     pixel_tune: vec4<f32>, // voxel-size threshold px, max history, trace rate, previous valid
@@ -276,9 +276,9 @@ fn trace_visible_paths(@builtin(global_invocation_id) id: vec3<u32>) {
     // One invocation exclusively owns this receiver, including sequential
     // visits. Extra allowance can advance several three-hit waves without
     // concurrent writes to a face or a permanent one-path-per-frame ceiling.
-    // Hybrid keeps its existing one-visit policy. Neither policy truncates a
-    // path or publishes its partial energy as a complete measurement.
-    let visits = min(select(1u, 32u, view.history.w != 0u), (wave.range.y - id.x + count - 1u) / count);
+    // A visit never truncates a path or publishes its partial energy as a
+    // complete measurement.
+    let visits = min(32u, (wave.range.y - id.x + count - 1u) / count);
     let reserved_sequence = view.cache.z != 0u && view.cache.x == cache_guard[0] && estimates[index].identity.w != 0u;
     // Cache admission reserved this dispatch's sequence range before tracing.
     // An older unfinished path keeps its own sequence while background work
@@ -476,7 +476,7 @@ fn publish_view(@builtin(global_invocation_id) id: vec3<u32>) {
     if id.x >= view.grid.z { return; }
     if id.x == 0u {
         far_output.viewport = view.viewport;
-        far_output.shape = vec4(view.grid.xy, 1u | (view.history.w << 1u), view.grid.w);
+        far_output.shape = vec4(view.grid.xy, 1u, view.grid.w);
     }
     let tiles = tile_shape();
     if id.x < tiles.x * tiles.y { far_output.heads[id.x] = atomicLoad(&pool.tiles[id.x].head); }

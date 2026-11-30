@@ -11,14 +11,13 @@ mod timing;
 pub use runtime::ViewReceipts;
 pub(crate) use runtime::install;
 
-// FarOutput's fixed header, optical table, face hash and spatial lists. Shared by
-// the active allocation and material placeholder; the unsized tail needs at
-// least one 48-byte FarPixel even before the first view has been published.
 /// Most visible-face receivers one camera can hold (`view_receivers` cap).
 pub(crate) const MAX_VIEW_RECEIVERS: u32 = 131_072;
-/// Published face hash (2x receivers), tile heads (receivers / 4) and links.
+/// FarOutput's fixed header, optical table, published face hash (2x
+/// receivers), tile heads (receivers / 4) and links.
 pub(crate) const OUTPUT_PREFIX_BYTES: u64 = 32 + 16384 + (262144 + 65536 + 131072) * 4;
-pub(crate) const EMPTY_OUTPUT_BYTES: u64 = OUTPUT_PREFIX_BYTES + 48;
+/// FarOutput with a 48-byte FarPixel per receiver.
+pub(crate) const DISPLAY_BYTES: u64 = OUTPUT_PREFIX_BYTES + MAX_VIEW_RECEIVERS as u64 * 48;
 /// Far tier output (`far_pixels`): camera, axis, grid, origin header.
 pub(crate) const PIXEL_HEADER_BYTES: u64 = 64;
 /// The far tier's output for a viewport: the header and 16 bytes per cell.
