@@ -457,3 +457,93 @@ What demand costs when on (M4):
 
 Worth not running when no one follows it, so it is off by default.
 
+
+## The bevy_voxel_world connector follows demand (design, 2026-11-29)
+
+BVW has no call to load a chunk: it spawns what its cameras' rays reach
+within `spawning_distance`, and (by default) unloads what leaves view
+beyond `min_despawn_distance`. The connector therefore cannot ask BVW for a
+requested page. It can declare the page to GI itself and sample it from
+the same generator BVW would use, so GI traces offscreen geometry BVW
+does not keep. Every policy choice comes from the world's own
+`VoxelWorldConfig`, so a game tunes demand with knobs it already has.
+
+### Remove
+
+- **`GiFallbackVoxel`.** It asked each game to repeat its generator as a
+  per-voxel lookup for positions no chunk covers. BVW's
+  `voxel_lookup_delegate` is that generator, scoped per chunk the way games
+  write it (the asteroids report, blind spot 3, found one game that could
+  not implement the trait). The connector calls the delegate for the chunk
+  BVW would generate at the page, as BVW's chunk task does. With demand off
+  the connector declares only covered pages, so nothing changes for
+  existing worlds; the lab's `impl GiFallbackVoxel` (a copy of its
+  generator) goes.
+- **`sample_chunk`'s fallback.** Every position inside a published chunk
+  has a drawn voxel (`drawn_coordinate` is `Some` across the chunk's
+  extent), so it was never called.
+- **The README's "FarAway to keep the lighting" as the only answer.** It
+  stays as the simplest choice; following demand is the other.
+
+### Add
+
+- **Opt-in:** `VoxelGiBvwPlugin::<C>::default().with_demand()` inserts
+  `VoxelGiDemand` and follows it. A host that wants its own policy inserts
+  `VoxelGiDemand` without it and declares pages itself.
+- **When:** a round follows the latest ranking once BVW has no spawned
+  chunk pending or generating (its view has loaded) and GI reports no
+  `geometry_pending` (it has taken in the last round). This is the
+  recommendation in `VoxelGiDemand`'s docs, made concrete, and it
+  self-clocks on GI's ingest: no count or rate to tune. GI samples nearest
+  pages first within its time budget, so a round never delays view pages
+  that arrive meanwhile.
+- **What:** every request within BVW's `spawning_distance` (level-0 chunk
+  distance from a `VoxelWorldCamera`, as BVW measures) that no spawned
+  chunk covers. Pages a pending chunk covers are left to BVW.
+- **Lookahead with fill hints:** BVW's cheap emptiness check is
+  `chunk_fill_hint`, and its spawning rays already pass through chunks
+  hinted empty. From each request the connector walks the pages along its
+  `direction`: pages hinted empty (and not edited) are declared with
+  `pages_empty`; the first page that is not is declared loaded. A world
+  that hints its sky resolves a column of open space in one round instead
+  of one page a round. Without hints it loads the requested page only.
+- **How it is sampled:** at the level of detail `chunk_lod` gives the page
+  from the nearest BVW camera (at most `MAX_GI_LOD`), at that level's mesh
+  spacing, so far demanded pages cost what BVW's own chunks there would.
+  BVW's world lookup (edits, fill hints) answers first, the generator for
+  the rest, as for any position no chunk covers.
+- **Held pages:** pages the connector declared for demand stay declared
+  until they are beyond `spawning_distance` plus BVW's retire margin of
+  every camera. A chunk BVW publishes over one takes over its sampling;
+  when that chunk retires, the page returns to the generator (or to
+  declared empty) instead of unloading. Pages BVW alone loaded unload as
+  before. The held set is bounded by the spawning sphere, as `FarAway` is,
+  but holds only what GI's light reached.
+
+### Risks
+
+- **Out-of-range requests stay ranked.** Requests beyond the spawning
+  distance are never followed, and GI keeps asking for them; on open
+  terrain sky rays dominate. If they fill the 1,024 cap, in-range pages
+  could be pushed out. Check the share of out-of-range requests on terrain.
+- **Edits inside pages declared empty.** GI stores an exact edit to a page
+  it holds as empty but does not rebuild the page (pages.rs applies edits
+  only to loaded pages), so a `BvwVoxelEdits` write into hinted sky out of
+  BVW's reach would not show. Fix in GI: rebuild declared-empty pages that
+  receive edits, as air plus the edits.
+- **Discovery without hints is a page a round** through open space.
+- **Moving starves demand.** While BVW streams the view, rounds wait. That
+  is the intended order (visible geometry first); held pages persist, so
+  only newly reached space waits.
+
+### Verification
+
+- Connector unit tests: generated pages use the delegate at the page's
+  level; a round declares the requested page, a hinted-empty run along its
+  direction, nothing while BVW is loading, nothing out of range; held
+  pages survive a covering chunk's retirement and leave beyond range.
+- Lab `house` (BVW-driven, FarAway today): `FarAwayOrOutOfView` with demand
+  off and on against the FarAway baseline, reveal/return with
+  `tools/view_cache_quality.py`, plus frame-time tails. Success: demand
+  closes most of the out-of-view relight that the default despawn opens,
+  with fewer GI pages than FarAway.
