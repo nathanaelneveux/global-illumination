@@ -390,33 +390,23 @@ struct Kernel {
     bindings: [Vec<u32>; 3],
 }
 fn shader(multisampled: bool) -> String {
-    let source = include_str!("../../../shaders/voxel_view_runtime.wgsl").replace(
-        "// #include voxel_view_trace.wgsl\n",
-        include_str!("../../../shaders/voxel_view_trace.wgsl"),
-    );
-    let source = include_retention(&include_paths(&source));
-    let source = source.replace(
-        "// #include voxel_view_cache.wgsl\n",
-        include_str!("../../../shaders/voxel_view_cache.wgsl"),
-    );
-    let source = source.replace(
-        "// #include voxel_view_discovery.wgsl\n",
-        include_str!("../../../shaders/voxel_view_discovery.wgsl"),
-    );
-    let source = source.replace(
-        "// #include voxel_view_pixels.wgsl\n",
-        include_str!("../../../shaders/voxel_view_pixels.wgsl"),
-    );
+    let mut source = crate::gpu::compose(include_str!("../../../shaders/voxel_view_runtime.wgsl"));
     if multisampled {
-        source
-            .replace("texture_depth_2d", "texture_depth_multisampled_2d")
-            .replace(
-                "var normals: texture_2d<f32>",
-                "var normals: texture_multisampled_2d<f32>",
-            )
-    } else {
-        source
+        for (single, multi) in [
+            (
+                "var depth: texture_depth_2d;",
+                "var depth: texture_depth_multisampled_2d;",
+            ),
+            (
+                "var normals: texture_2d<f32>;",
+                "var normals: texture_multisampled_2d<f32>;",
+            ),
+        ] {
+            assert_eq!(source.matches(single).count(), 1, "{single}");
+            source = source.replacen(single, multi, 1);
+        }
     }
+    source
 }
 
 #[derive(Resource)]

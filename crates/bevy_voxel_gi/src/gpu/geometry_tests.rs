@@ -12,7 +12,7 @@ fn shared_visibility(
 ) -> u32 {
     let device = &context.device;
     let queue = &context.queue;
-    let source = include_traversal(
+    let source = compose(
         r#"
 struct Params { counts: vec4<u32>, minimum: vec4<i32>, maximum: vec4<i32> }
 @group(0) @binding(0) var<uniform> params: Params;
@@ -275,7 +275,7 @@ fn bench_traversal_on_terrain() {
     let device = &gpu.context.device;
     let queue = &gpu.context.queue;
     for visible in [false, true] {
-        let source = include_traversal(&format!(
+        let source = compose(&format!(
             r#"
 struct Params {{ counts: vec4<u32>, minimum: vec4<i32>, maximum: vec4<i32> }}
 @group(0) @binding(0) var<uniform> params: Params;
@@ -413,7 +413,7 @@ fn bench_point_lookups_on_terrain() {
     let geometry = gpu.geometry_display().unwrap();
     let device = &gpu.context.device;
     let queue = &gpu.context.queue;
-    let source = include_traversal(
+    let source = compose(
         r#"
 struct Params { counts: vec4<u32>, minimum: vec4<i32>, maximum: vec4<i32> }
 @group(0) @binding(0) var<uniform> params: Params;

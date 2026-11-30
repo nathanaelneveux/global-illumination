@@ -16,7 +16,7 @@ struct ViewReceiver {
 }
 
 fn shader() -> String {
-    include_paths(include_str!("../../shaders/voxel_view_trace.wgsl"))
+    compose(include_str!("../../shaders/voxel_view_trace.wgsl"))
 }
 
 #[test]

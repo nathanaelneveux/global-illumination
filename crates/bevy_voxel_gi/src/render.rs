@@ -406,7 +406,7 @@ pub const PRESENTATION_SHADER: Handle<Shader> =
 /// The `bevy_voxel_gi::presentation` module's source, for hosts composing
 /// shaders outside Bevy's asset pipeline (e.g. composition tests).
 pub fn presentation_shader_source() -> String {
-    super::gpu::include_traversal(include_str!("../shaders/voxel_gi_presentation.wesl"))
+    super::gpu::compose(include_str!("../shaders/voxel_gi_presentation.wesl"))
 }
 
 /// GI's bindings for a host material (104 and 106-111 of the material bind

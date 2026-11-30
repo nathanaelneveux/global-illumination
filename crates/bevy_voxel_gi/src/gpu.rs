@@ -25,28 +25,63 @@ use super::world::{TransportScene, VoxelGiMaterials};
 
 /// The world-space consumer with the shared transport and traversal included.
 static SHADER: std::sync::LazyLock<String> =
-    std::sync::LazyLock::new(|| include_paths(include_str!("../shaders/voxel_trace.wgsl")));
+    std::sync::LazyLock::new(|| compose(include_str!("../shaders/voxel_trace.wgsl")));
 
-/// Compose a transport consumer without duplicating the lighting estimator.
-pub(crate) fn include_paths(source: &str) -> String {
-    const MARKER: &str = "// #include voxel_path.wgsl\n";
-    assert_eq!(
-        source.matches(MARKER).count(),
-        1,
-        "shader needs one path include"
-    );
-    include_traversal(&source.replacen(MARKER, include_str!("../shaders/voxel_path.wgsl"), 1))
-}
+/// The fragments a shader can include with a `// #include <name>` line.
+const FRAGMENTS: [(&str, &str); 7] = [
+    (
+        "voxel_path.wgsl",
+        include_str!("../shaders/voxel_path.wgsl"),
+    ),
+    (
+        "voxel_traversal.wgsl",
+        include_str!("../shaders/voxel_traversal.wgsl"),
+    ),
+    (
+        "voxel_retention.wgsl",
+        include_str!("../shaders/voxel_retention.wgsl"),
+    ),
+    (
+        "voxel_view_trace.wgsl",
+        include_str!("../shaders/voxel_view_trace.wgsl"),
+    ),
+    (
+        "voxel_view_cache.wgsl",
+        include_str!("../shaders/voxel_view_cache.wgsl"),
+    ),
+    (
+        "voxel_view_discovery.wgsl",
+        include_str!("../shaders/voxel_view_discovery.wgsl"),
+    ),
+    (
+        "voxel_view_pixels.wgsl",
+        include_str!("../shaders/voxel_view_pixels.wgsl"),
+    ),
+];
 
-/// Insert the shared traversal (`voxel_traversal.wgsl`) at its include marker,
-/// for a material shader that reads `VoxelGiMaterialData`'s geometry.
-pub fn include_traversal(source: &str) -> String {
-    const MARKER: &str = "// #include voxel_traversal.wgsl\n";
-    assert!(
-        source.contains(MARKER),
-        "shader lacks the traversal include marker"
-    );
-    source.replacen(MARKER, include_str!("../shaders/voxel_traversal.wgsl"), 1)
+/// `source` with each `// #include <name>` line replaced by that fragment,
+/// whose own includes expand in turn. An unknown name, or a fragment included
+/// twice, panics with its name.
+pub(crate) fn compose(source: &str) -> String {
+    fn expand(source: &str, included: &mut Vec<&'static str>, out: &mut String) {
+        for line in source.split_inclusive('\n') {
+            let Some(name) = line.strip_prefix("// #include ") else {
+                out.push_str(line);
+                continue;
+            };
+            let name = name.trim_end();
+            let &(name, fragment) = FRAGMENTS
+                .iter()
+                .find(|(known, _)| *known == name)
+                .unwrap_or_else(|| panic!("unknown shader include {name}"));
+            assert!(!included.contains(&name), "{name} is included twice");
+            included.push(name);
+            expand(fragment, included, out);
+        }
+    }
+    let mut out = String::with_capacity(source.len());
+    expand(source, &mut Vec::new(), &mut out);
+    out
 }
 
 /// Runs `build` inside validation and internal error scopes and returns the
@@ -68,12 +103,6 @@ pub(crate) fn scoped<T>(device: &RenderDevice, build: impl FnOnce() -> T) -> Res
     }
 }
 
-fn include_retention(source: &str) -> String {
-    source.replace(
-        "// #include voxel_retention.wgsl\n",
-        include_str!("../shaders/voxel_retention.wgsl"),
-    )
-}
 const RESULT_BYTES: usize = 96;
 const TASK_BYTES: usize = 32;
 

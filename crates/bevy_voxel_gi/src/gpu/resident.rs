@@ -27,7 +27,7 @@ const SELECTION_WORDS: usize = 4 * 256 + 4 * 3 + 2;
 pub(super) const MIRROR_RECORD_BYTES: usize = 7 * 16;
 const SEL_MIRRORS: u64 = 1037;
 static SHADER: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
-    include_retention(include_str!("../../shaders/voxel_accumulate.wgsl"))
+    super::compose(include_str!("../../shaders/voxel_accumulate.wgsl"))
 });
 type Key = (IVec3, usize);
 
