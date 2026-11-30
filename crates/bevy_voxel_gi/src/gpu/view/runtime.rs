@@ -144,7 +144,7 @@ fn configure_views(
     let flips = std::mem::take(&mut *view.sun_flips.lock().unwrap());
     if let Some(mut runtime) = runtime {
         let runtime = &mut *runtime;
-        let interest = runtime.interest.regions(&runtime.loaded_pages);
+        let interest = runtime.interest_regions();
         if view.interest != interest {
             view.interest = interest;
         }

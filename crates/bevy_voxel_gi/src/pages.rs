@@ -175,7 +175,8 @@ impl PageEdits {
     }
 }
 
-/// The bounding box of the pages the host has declared loaded: view
+/// The bounding box of the pages that hold the host's geometry: pages
+/// declared loaded, and pages declared empty that hold exact edits. View
 /// discovery and the far tier only light pixels inside it. Inside, geometry
 /// the host has rendered but GI has not yet published keeps a pending
 /// receiver; outside (a host rendering beyond its GI interest) there is
@@ -199,12 +200,13 @@ impl Interest {
         );
     }
 
-    /// The interest in 16-voxel regions (inclusive), refreshed if due.
-    pub(super) fn regions(&mut self, loaded: &HashSet<IVec3>) -> Option<(IVec3, IVec3)> {
+    /// The interest in 16-voxel regions (inclusive), refreshed from `pages`
+    /// if due.
+    fn regions(&mut self, pages: impl IntoIterator<Item = IVec3>) -> Option<(IVec3, IVec3)> {
         self.frames += 1;
         if self.stale && self.frames >= Self::RECOMPUTE_FRAMES {
             self.pages = None;
-            for &page in loaded {
+            for page in pages {
                 self.load(page);
             }
             self.stale = false;
@@ -213,6 +215,20 @@ impl Interest {
         let per_page = (PAGE_EDGE / 16) as i32;
         self.pages
             .map(|(min, max)| (min * per_page, max * per_page + IVec3::splat(per_page - 1)))
+    }
+}
+
+impl super::VoxelGiRuntime {
+    /// The display interest in 16-voxel regions (see [`Interest`]).
+    pub(super) fn interest_regions(&mut self) -> Option<(IVec3, IVec3)> {
+        let empty = &self.empty_pages;
+        let edited_empty = self
+            .page_edits
+            .0
+            .keys()
+            .filter(|page| empty.contains(*page));
+        self.interest
+            .regions(self.loaded_pages.iter().chain(edited_empty).copied())
     }
 }
 
@@ -271,10 +287,14 @@ pub(super) fn ingest_input(
                         {
                             runtime.removed_pages.remove(&page);
                             runtime.dirty_pages.insert(page);
+                            if runtime.page_edits.0.contains_key(&page) {
+                                runtime.interest.load(page);
+                            }
                         }
                     } else if runtime.empty_pages.remove(&page) {
                         runtime.dirty_pages.remove(&page);
                         runtime.removed_pages.insert(page);
+                        runtime.interest.stale = true;
                     }
                 }
             }
@@ -307,7 +327,11 @@ pub(super) fn ingest_input(
     for (voxel, material) in explicit_dirty.edits.drain() {
         let page = page_of(voxel);
         runtime.page_edits.insert(voxel, material);
-        // A page declared empty is built as air plus its exact edits.
+        // A page declared empty is built as air plus its exact edits, and
+        // its edits are geometry the view lights.
+        if runtime.empty_pages.contains(&page) {
+            runtime.interest.load(page);
+        }
         if runtime.loaded_pages.contains(&page) || runtime.empty_pages.contains(&page) {
             runtime.dirty_pages.insert(page);
             runtime.dirty_voxels.insert(voxel);
@@ -761,9 +785,9 @@ mod tests {
     #[test]
     fn interest_widens_on_load_and_shrinks_only_when_recomputed() {
         let mut interest = Interest::default();
-        let mut loaded = HashSet::new();
+        let mut loaded: HashSet<IVec3> = HashSet::new();
         assert_eq!(
-            interest.regions(&loaded),
+            interest.regions(loaded.iter().copied()),
             None,
             "no declared pages: no bounds"
         );
@@ -773,24 +797,56 @@ mod tests {
         }
         let both = Some((IVec3::new(-2, 0, 4), IVec3::new(7, 3, 5)));
         assert_eq!(
-            interest.regions(&loaded),
+            interest.regions(loaded.iter().copied()),
             both,
             "two 16-voxel regions per page edge"
         );
         loaded.remove(&IVec3::new(3, 1, 2));
         interest.stale = true;
         assert_eq!(
-            interest.regions(&loaded),
+            interest.regions(loaded.iter().copied()),
             both,
             "a stale box is kept until due"
         );
         for _ in 0..Interest::RECOMPUTE_FRAMES {
-            interest.regions(&loaded);
+            interest.regions(loaded.iter().copied());
         }
         assert_eq!(
-            interest.regions(&loaded),
+            interest.regions(loaded.iter().copied()),
             Some((IVec3::new(-2, 0, 4), IVec3::new(-1, 1, 5)))
         );
+    }
+
+    #[test]
+    fn edits_in_declared_empty_pages_widen_the_display_interest() {
+        let mut app = app(true);
+        let mut input = app.world_mut().resource_mut::<VoxelGiInput>();
+        input.page_loaded(IVec3::ZERO);
+        input.pages_empty(IVec3::new(2, 0, 0), IVec3::new(2, 0, 0));
+        app.update();
+        let interest = |app: &mut App| {
+            app.world_mut()
+                .resource_mut::<VoxelGiRuntime>()
+                .interest_regions()
+        };
+        let loaded_only = Some((IVec3::ZERO, IVec3::ONE));
+        assert_eq!(interest(&mut app), loaded_only, "empty space is not lit");
+        // A block placed in the declared page: its region (4, 0, 0) is lit.
+        app.world_mut()
+            .resource_mut::<VoxelGiInput>()
+            .edit_voxel(IVec3::new(65, 1, 1), GiVoxel::solid(2));
+        app.update();
+        let both = Some((IVec3::ZERO, IVec3::new(5, 1, 1)));
+        assert_eq!(interest(&mut app), both);
+        // Withdrawn, the page leaves the interest once it is recomputed.
+        app.world_mut()
+            .resource_mut::<VoxelGiInput>()
+            .pages_unknown(IVec3::new(2, 0, 0), IVec3::new(2, 0, 0));
+        app.update();
+        for _ in 0..Interest::RECOMPUTE_FRAMES {
+            interest(&mut app);
+        }
+        assert_eq!(interest(&mut app), loaded_only);
     }
 
     #[test]
