@@ -23,8 +23,8 @@ pub(super) fn compare_probes(a: &[SurfaceProbe], b: &[SurfaceProbe]) {
 fn sparse_geometry_uploads_survive_growth_and_residency_changes() {
     let mut candidate = super::tests::native_tracer();
     let mut reference = GpuTracer::new(candidate.context.clone()).unwrap();
-    reference.full_geometry_uploads_for_benchmark = true;
-    reference.packed.revisit_unchanged_for_benchmark = true;
+    reference.reference_full_geometry_uploads = true;
+    reference.packed.reference_revisit_unchanged = true;
     let materials = VoxelGiMaterials::default();
     let sources = TransportSources::default();
     let mut page = vec![AIR; volume_len(PAGE_SIZE)];

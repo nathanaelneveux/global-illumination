@@ -324,7 +324,7 @@ pub(crate) struct GpuTracer {
     footprint_bindings: Option<CachedBindings<8>>,
     finish_footprint_bindings: Option<CachedBindings<3>>,
     #[cfg(test)]
-    full_geometry_uploads_for_benchmark: bool,
+    reference_full_geometry_uploads: bool,
     packed: PackedScene,
     scene: Option<Arc<TransportScene>>,
     params: UploadBuffer,
@@ -511,8 +511,7 @@ impl GpuTracer {
             footprint_bindings: None,
             finish_footprint_bindings: None,
             #[cfg(test)]
-            #[cfg(test)]
-            full_geometry_uploads_for_benchmark: false,
+            reference_full_geometry_uploads: false,
             packed: PackedScene::default(),
             scene: None,
             params: UploadBuffer::new(

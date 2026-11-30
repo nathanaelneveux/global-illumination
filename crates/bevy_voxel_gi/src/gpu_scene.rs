@@ -15,9 +15,9 @@ const TABLE_WORDS: usize = 64;
 #[derive(Default)]
 pub(crate) struct PackedScene {
     #[cfg(test)]
-    pub(super) revisit_unchanged_for_benchmark: bool,
+    pub(super) reference_revisit_unchanged: bool,
     #[cfg(test)]
-    full_discovery_for_benchmark: bool,
+    reference_full_discovery: bool,
     stamp: Option<SceneStamp>,
     top_level: Option<TopLevelAadf>,
     regions: HashMap<IVec3, RegionAllocation>,
@@ -73,11 +73,11 @@ impl PackedScene {
         #[cfg(not(test))]
         let reuse_enabled = true;
         #[cfg(test)]
-        let reuse_enabled = !self.revisit_unchanged_for_benchmark;
+        let reuse_enabled = !self.reference_revisit_unchanged;
         #[cfg(not(test))]
         let use_lineage = true;
         #[cfg(test)]
-        let use_lineage = !self.full_discovery_for_benchmark;
+        let use_lineage = !self.reference_full_discovery;
         let mut changed = (reuse_enabled && use_lineage)
             .then(|| {
                 self.stamp
@@ -481,7 +481,7 @@ mod tests {
         let mut scene = TransportScene::default();
         let mut incremental = PackedScene::default();
         let mut control = PackedScene {
-            full_discovery_for_benchmark: true,
+            reference_full_discovery: true,
             ..default()
         };
         for step in 0..48 {
