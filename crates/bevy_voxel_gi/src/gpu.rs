@@ -722,9 +722,9 @@ impl GpuTracer {
                 .map(|i| {
                     let material = materials.get(i);
                     GpuMaterial {
-                        diffuse: spectrum_vec(material.diffuse),
+                        diffuse: material.diffuse.extend(0.0),
                         diffuse_extra: Vec4::ZERO,
-                        emission: spectrum_vec(material.emission),
+                        emission: material.emission.extend(0.0),
                         emission_extra: Vec4::new(0.0, material.emission.max_element(), 0.0, 0.0),
                     }
                 })
@@ -742,7 +742,7 @@ impl GpuTracer {
                 .iter()
                 .map(|light| GpuLight {
                     position_range: light.direction.normalize_or_zero().extend(-1.0),
-                    energy: spectrum_vec(light.radiance),
+                    energy: light.radiance.extend(0.0),
                     extra: Vec4::new(
                         0.0,
                         light.custom_visible.x,
@@ -752,7 +752,7 @@ impl GpuTracer {
                 })
                 .chain(sources.points.iter().map(|light| GpuLight {
                     position_range: light.position.extend(light.range),
-                    energy: spectrum_vec(light.intensity),
+                    energy: light.intensity.extend(0.0),
                     extra: Vec4::new(
                         0.0,
                         light.custom_visible.x,
@@ -787,7 +787,7 @@ impl GpuTracer {
                 .top_level
                 .maximum
                 .extend(sources.directional.len() as i32),
-            environment: spectrum_vec(sources.environment),
+            environment: sources.environment.extend(0.0),
             extra: Vec4::new(
                 f32::from(work.demand),
                 super::tracer::MAX_PATH_DISTANCE,
@@ -1078,8 +1078,8 @@ impl GpuTracer {
             let values: [f32; 24] = std::array::from_fn(|i| {
                 f32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap())
             });
-            let mean = decode_spectrum(&values[0..4], values[4]);
-            let second = decode_spectrum(&values[8..12], values[12]);
+            let mean = decode_spectrum(&values[0..4]);
+            let second = decode_spectrum(&values[8..12]);
             // Unloaded-space samples are excluded from both mean and count.
             let known = values[5] as u32;
             let count = face.samples.saturating_add(known).min(HISTORY_LIMIT);
@@ -1102,7 +1102,7 @@ impl GpuTracer {
                 face.samples = count;
                 face.sequence = face.sequence.wrapping_add(samples);
             }
-            face.direct = decode_spectrum(&values[16..20], values[20]);
+            face.direct = decode_spectrum(&values[16..20]);
             face.custom_direct = Vec3::new(values[21], values[22], values[23]);
             face.updated_at = Some(submitted);
         }
@@ -1127,9 +1127,9 @@ impl GpuTracer {
                     gpu_settled: Some(values[5].to_bits() & 0x8000_0000 != 0),
                     voxel,
                     face,
-                    radiance: decode_spectrum(&values[0..4], values[4]),
-                    second_moment: decode_spectrum(&values[8..12], values[12]),
-                    direct: decode_spectrum(&values[16..20], values[20]),
+                    radiance: decode_spectrum(&values[0..4]),
+                    second_moment: decode_spectrum(&values[8..12]),
+                    direct: decode_spectrum(&values[16..20]),
                     custom_direct: Vec3::new(values[21], values[22], values[23]),
                     samples: values[5].to_bits() & 0x3fff_ffff,
                     history_cap: u32::MAX,
@@ -1296,10 +1296,7 @@ fn dispatch_footprints(tracer: &mut GpuTracer, encoder: &mut wgpu::CommandEncode
     pass.dispatch_workgroups(tasks.div_ceil(64), 1, 1);
 }
 
-fn spectrum_vec(energy: Vec3) -> Vec4 {
-    energy.extend(0.0)
-}
-fn decode_spectrum(value: &[f32], _unused: f32) -> Vec3 {
+fn decode_spectrum(value: &[f32]) -> Vec3 {
     Vec3::new(value[0], value[1], value[2]).finite_or_zero()
 }
 /// `value` in the std430 layout GI's WGSL declares, as `ShaderBuffer::from`

@@ -102,7 +102,7 @@ impl GpuTracer {
                     .top_level
                     .maximum
                     .extend(sources.directional.len() as i32),
-                environment: spectrum_vec(sources.environment),
+                environment: sources.environment.extend(0.0),
                 extra: Vec4::new(
                     0.0,
                     super::super::tracer::MAX_PATH_DISTANCE,

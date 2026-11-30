@@ -10,14 +10,6 @@ struct FaceTask {
     padding1: u32,
     padding2: u32,
 }
-struct FaceResult {
-    mean: vec4<f32>,
-    mean_extra: vec4<f32>,
-    second: vec4<f32>,
-    second_extra: vec4<f32>, // reserved
-    direct: vec4<f32>,
-    direct_extra: vec4<f32>,
-}
 @group(0) @binding(6) var<storage, read> tasks: array<FaceTask>;
 // Six float4s per face.
 @group(0) @binding(7) var<storage, read_write> results: array<vec4<u32>>;

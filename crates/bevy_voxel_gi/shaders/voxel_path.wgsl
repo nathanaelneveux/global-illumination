@@ -14,11 +14,11 @@ override PATH_STEPS: u32 = 2048u;
 override BUDGETED_RAYS: bool = false;
 struct Params {
     counts: vec4<u32>, // tasks, samples per face, directory mask, light count
-    minimum: vec4<i32>, // xyz: scene bounds, w: shared corner task count
+    minimum: vec4<i32>, // xyz: scene bounds, w: unused
     maximum: vec4<i32>, // xyz: scene bounds, w: directional light count
     environment: vec4<f32>,
     extra: vec4<f32>, // demand evidence on (1) or off (0), directional horizon, emitter power/count
-    transport: vec4<f32>, // shortened diffuse/voxel-emitter reach, reserved
+    transport: vec4<f32>, // shortened diffuse/voxel-emitter reach, custom direct RGB on (1) or off (0)
 }
 struct Material {
     diffuse: vec4<f32>,

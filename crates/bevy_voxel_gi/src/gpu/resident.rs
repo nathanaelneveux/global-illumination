@@ -1423,7 +1423,8 @@ fn encode_seed(
         (8, face.second_moment),
         (16, face.direct),
     ] {
-        for (i, value) in spectrum_vec(energy)
+        for (i, value) in energy
+            .extend(0.0)
             .to_array()
             .into_iter()
             .chain([0.0])
