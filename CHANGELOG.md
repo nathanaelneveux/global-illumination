@@ -8,6 +8,7 @@ The crates share one version. The format follows
 
 ### Changed
 
+- `bevy_voxel_world` 0.19.3 (batch edits, edit sync and save support).
 - `VoxelGiDemand` lists the undeclared pages GI's own rays reached,
   weighted by the light that depended on them, instead of ranking every page
   near the cameras and sun columns, buried and empty ones included. Read
