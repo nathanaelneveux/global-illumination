@@ -45,6 +45,20 @@ struct Slot {
     model_epoch: u64,
 }
 
+/// The world cache's per-batch uniform (`Controls` in voxel_accumulate.wgsl).
+#[derive(Clone, Copy, Default, ShaderType)]
+struct Controls {
+    counts: UVec4,
+    options: UVec4,
+    display: UVec4,
+    limits: UVec4,
+    schedule: UVec4,
+    focus: UVec4,
+    batch: UVec4,
+    edits: UVec4,
+    mirror: UVec4,
+}
+
 pub(super) struct ResidentAccumulator {
     pub bindings: Vec<ResidentBinding>,
     slots: HashMap<Key, Slot>,
@@ -696,60 +710,66 @@ impl ResidentAccumulator {
         let milliseconds = self.origin.elapsed().as_millis() as u32;
         #[cfg(test)]
         let milliseconds = self.clock_ms.unwrap_or(milliseconds);
-        let control = [
-            self.cpu_faces + self.picks,
-            samples,
-            milliseconds,
-            if work.history_limit == 0 {
-                HISTORY_LIMIT
-            } else {
-                work.history_limit.min(HISTORY_LIMIT)
-            },
-            work.response_seconds.max(0.001).to_bits(),
-            (self.input_bytes.len() / 16) as u32,
-            0, // reserved (was world display reconstruction)
-            0,
-            0, // reserved (was the render transition clock)
-            0,
-            if work.history_recency >= 1.0 {
-                work.history_recency.to_bits()
-            } else {
-                1.0f32.to_bits()
-            },
-            work.measured_retention.max(0.0).to_bits(),
-            0,
-            self.event_count,
-            self.high_water,
-            (super::super::retention::INFLUENCE_RADIUS as u32).pow(2),
-            work.transport_revision as u32,
-            work.stable_error.to_bits(),
-            work.stable_samples,
-            work.audit_ms,
-            work.focus.x as u32,
-            work.focus.y as u32,
-            work.focus.z as u32,
-            self.picks,
-            self.cpu_faces,
-            work.batch_id,
-            self.classify_range.0,
-            self.classify_range.1,
-            self.measure_positions,
-            self.measure_entries,
-            (super::super::geometry::MEASURED_RELIGHT_RADIUS as u32).pow(2),
-            (super::super::geometry::RELIGHT_RADIUS as u32).pow(2),
-            self.mirror_budget,
-            0,
-            0,
-            0,
-        ];
-        self.control.upload(
-            device,
-            queue,
-            &control
-                .into_iter()
-                .flat_map(u32::to_le_bytes)
-                .collect::<Vec<_>>(),
-        )?;
+        let controls = Controls {
+            counts: UVec4::new(
+                self.cpu_faces + self.picks,
+                samples,
+                milliseconds,
+                if work.history_limit == 0 {
+                    HISTORY_LIMIT
+                } else {
+                    work.history_limit.min(HISTORY_LIMIT)
+                },
+            ),
+            options: UVec4::new(
+                work.response_seconds.max(0.001).to_bits(),
+                (self.input_bytes.len() / 16) as u32,
+                0,
+                0,
+            ),
+            display: UVec4::new(
+                0,
+                0,
+                if work.history_recency >= 1.0 {
+                    work.history_recency.to_bits()
+                } else {
+                    1.0f32.to_bits()
+                },
+                work.measured_retention.max(0.0).to_bits(),
+            ),
+            limits: UVec4::new(
+                0,
+                self.event_count,
+                self.high_water,
+                (super::super::retention::INFLUENCE_RADIUS as u32).pow(2),
+            ),
+            schedule: UVec4::new(
+                work.transport_revision as u32,
+                work.stable_error.to_bits(),
+                work.stable_samples,
+                work.audit_ms,
+            ),
+            focus: UVec4::new(
+                work.focus.x as u32,
+                work.focus.y as u32,
+                work.focus.z as u32,
+                self.picks,
+            ),
+            batch: UVec4::new(
+                self.cpu_faces,
+                work.batch_id,
+                self.classify_range.0,
+                self.classify_range.1,
+            ),
+            edits: UVec4::new(
+                self.measure_positions,
+                self.measure_entries,
+                (super::super::geometry::MEASURED_RELIGHT_RADIUS as u32).pow(2),
+                (super::super::geometry::RELIGHT_RADIUS as u32).pow(2),
+            ),
+            mirror: UVec4::new(self.mirror_budget, 0, 0, 0),
+        };
+        self.control.upload(device, queue, &std430(&controls))?;
         Ok(())
     }
 
@@ -1530,6 +1550,30 @@ mod tests {
         drop(mapped);
         buffer.unmap();
         words
+    }
+
+    #[test]
+    fn controls_mirror_the_shader() {
+        let m = UVec4::splat;
+        let controls = Controls {
+            counts: m(1),
+            options: m(2),
+            display: m(3),
+            limits: m(4),
+            schedule: m(5),
+            focus: m(6),
+            batch: m(7),
+            edits: m(8),
+            mirror: m(9),
+        };
+        crate::gpu::reflect::assert_mirrors(
+            &std430(&controls),
+            crate::gpu::reflect::Reflection::new(&SHADER).layout("Controls"),
+            &[
+                "counts", "options", "display", "limits", "schedule", "focus", "batch", "edits",
+                "mirror",
+            ],
+        );
     }
 
     #[test]
