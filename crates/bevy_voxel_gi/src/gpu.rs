@@ -319,16 +319,12 @@ pub(crate) struct GpuTracer {
     quality_pipelines: bevy::platform::collections::HashMap<(u32, bool, u32), ComputePipeline>,
     faces_per_workgroup: u32,
     adaptive_lanes: bool,
-    #[cfg(test)]
-    fixed_path_lanes: Option<u32>,
     footprint_pipeline: ComputePipeline,
     finish_footprint_pipeline: ComputePipeline,
     footprint_bindings: Option<CachedBindings<8>>,
     finish_footprint_bindings: Option<CachedBindings<3>>,
     #[cfg(test)]
     full_geometry_uploads_for_benchmark: bool,
-    #[cfg(test)]
-    legacy_task_encoding_for_benchmark: bool,
     packed: PackedScene,
     scene: Option<Arc<TransportScene>>,
     params: UploadBuffer,
@@ -510,8 +506,6 @@ impl GpuTracer {
             faces_per_workgroup,
             // Legacy test/reference shaders keep their original fixed layout.
             adaptive_lanes: cooperative,
-            #[cfg(test)]
-            fixed_path_lanes: None,
             footprint_pipeline,
             finish_footprint_pipeline,
             footprint_bindings: None,
@@ -519,8 +513,6 @@ impl GpuTracer {
             #[cfg(test)]
             #[cfg(test)]
             full_geometry_uploads_for_benchmark: false,
-            #[cfg(test)]
-            legacy_task_encoding_for_benchmark: false,
             packed: PackedScene::default(),
             scene: None,
             params: UploadBuffer::new(
@@ -830,14 +822,7 @@ impl GpuTracer {
             self.last_decode_ms = 0.0;
             return Ok(None);
         }
-        #[cfg(not(test))]
         encode_tasks(&mut self.task_bytes, work);
-        #[cfg(test)]
-        if self.legacy_task_encoding_for_benchmark {
-            self.task_bytes = task_tests::legacy_task_bytes(work);
-        } else {
-            encode_tasks(&mut self.task_bytes, work);
-        }
         self.tasks.upload(device, queue, &self.task_bytes)?;
         // Readback: the CPU's faces, then (with GPU picks) the
         // statistics-mirror count and records. Picks themselves are not read
@@ -1197,8 +1182,6 @@ impl GpuTracer {
         } else {
             self.pipeline_key.2
         };
-        #[cfg(test)]
-        let lanes = self.fixed_path_lanes.unwrap_or(lanes);
         let key = (
             transport.bounces,
             transport.reach < super::tracer::MAX_PATH_DISTANCE,

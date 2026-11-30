@@ -42,8 +42,6 @@ struct Slot {
     material: u8,
     revision: u64,
     model_epoch: u64,
-    task_epoch: u64,
-    task_index: u32,
 }
 
 pub(super) struct ResidentAccumulator {
@@ -53,7 +51,6 @@ pub(super) struct ResidentAccumulator {
     free: Vec<u32>,
     high_water: u32,
     incarnation: u32,
-    task_epoch: u64,
     scene: Option<Arc<TransportScene>>,
     origin: Instant,
     shared_view_cache: bool,
@@ -200,7 +197,6 @@ impl ResidentAccumulator {
             free: Vec::new(),
             high_water: 0,
             incarnation: 0,
-            task_epoch: 0,
             scene: None,
             origin: Instant::now(),
             shared_view_cache: false,
@@ -410,10 +406,6 @@ impl ResidentAccumulator {
         self.input_bytes.clear();
         self.cap_bytes.clear();
         self.seed_bytes.clear();
-        self.task_epoch = self
-            .task_epoch
-            .checked_add(1)
-            .ok_or("resident task epoch exhausted")?;
         for job in &work.probes {
             let cap = work.faces[job.faces()]
                 .first()
@@ -494,10 +486,8 @@ impl ResidentAccumulator {
                         address: face.resident,
                     });
                 }
-                let task_index = self.input_bytes.len() / 16;
-                slot.task_epoch = self.task_epoch;
-                slot.task_index = task_index as u32;
-                for word in [slot.index, seed, face.history_cap, task_index as u32] {
+                let task_index = (self.input_bytes.len() / 16) as u32;
+                for word in [slot.index, seed, face.history_cap, task_index] {
                     self.input_bytes.extend_from_slice(&word.to_le_bytes());
                 }
             }
@@ -806,8 +796,6 @@ impl ResidentAccumulator {
             material,
             revision: u64::MAX,
             model_epoch: u64::MAX,
-            task_epoch: 0,
-            task_index: 0,
         }
     }
 
