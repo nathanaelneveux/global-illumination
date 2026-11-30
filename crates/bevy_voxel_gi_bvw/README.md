@@ -12,15 +12,15 @@ texture and its lighting properties.
 
 ## Quick start
 
-Use Bevy 0.20, `bevy_voxel_world` 0.19 and matching versions of the two GI
-crates.
+Use Bevy 0.20, `bevy_voxel_world` 0.19.3 and matching versions of the two
+GI crates.
 
 ```toml
 [dependencies]
 bevy = "0.20"
-bevy_voxel_gi = "0.2"
-bevy_voxel_gi_bvw = "0.2"
-bevy_voxel_world = "0.19"
+bevy_voxel_gi = "0.3"
+bevy_voxel_gi_bvw = "0.3"
+bevy_voxel_world = "0.19.3"
 ```
 
 If you already have a world, keep its `VoxelWorldConfig` and voxel generator.

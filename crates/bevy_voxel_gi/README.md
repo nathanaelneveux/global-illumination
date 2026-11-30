@@ -20,7 +20,7 @@ For your own voxel storage, add the core crate to your app.
 ```toml
 [dependencies]
 bevy = "0.20"
-bevy_voxel_gi = "0.2"
+bevy_voxel_gi = "0.3"
 ```
 
 To see a working room first, run the example from a
@@ -152,16 +152,19 @@ Tell GI whenever the world changes:
 GI lights the pages you declare. Space you haven't declared is unknown: a
 ray that crosses it toward declared geometry is dropped, and one with
 nothing declared beyond it counts as sky. Declare space you know is empty
-with `VoxelGiInput::pages_empty`, and GI crosses it as air. If you stream only what the camera sees, light changes
-when you turn: the walls behind the camera stop bouncing light, and terrain
-toward the sun stops casting shadows. Insert `VoxelGiDemand` and GI lists
-the undeclared pages its rays reached, most needed first: a hint for where
-loading would change the light. Once what the camera sees has loaded,
-load them in that order as far as your budget allows, and declare those
-that turn out empty. Each request carries the way GI's rays were heading,
-for looking ahead with whatever your engine offers. If you keep everything
-near the camera loaded and declared, leave it out: GI then spends nothing
-on it.
+with `VoxelGiInput::pages_empty`, and GI crosses it as air. A box never
+overrides a loaded page, so unload a page before you declare it empty.
+
+If you stream only what the camera sees, light changes when you turn: the
+walls behind the camera stop bouncing light, and terrain toward the sun
+stops casting shadows. Insert `VoxelGiDemand` and GI lists the undeclared
+pages its rays reached, most needed first. The list is a hint for where
+loading would change the light. Once what the camera sees has loaded, load
+the requests in that order as far as your budget allows, and declare those
+that turn out empty. Each `PageRequest` carries the way GI's rays were
+heading, and `pages_ahead()` walks the pages past it, for looking ahead
+with whatever your engine offers. If you keep everything near the camera
+loaded and declared, leave demand out: GI then spends nothing on it.
 
 To watch an edit change the light, run the
 [`edits` example](https://github.com/nathanaelneveux/global-illumination/blob/HEAD/crates/bevy_voxel_gi/examples/edits.rs):

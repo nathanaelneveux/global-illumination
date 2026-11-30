@@ -228,21 +228,22 @@ visibility, draws a ray-traced far field and is heading for co-op, ships and
 planets. Its GI adapter and notes point at these gaps. Each is general: any
 streaming or ray-traced host meets it.
 
-- **Geometry demand: landed as `VoxelGiDemand` (2026-11-14), unqualified.**
-  It ranks pages by distance from the cameras and along each sun's shadow
-  column (the world cache's receivers swept 768 voxels toward the sun). It
-  costs a copy of the camera and sun inputs per frame, and only when they
-  change. The ranking's shape is reasoned, not measured: qualify it in the
-  engine (its sparse-near experiment lost offscreen shadow casters) by
-  comparing visibility-only acquisition, acquisition plus demand to a budget,
-  and full acquisition, on `house`-like returns and sun shadows. BVW has no
-  hook to keep chunks a consumer asks for, so the BVW connector cannot honor
-  demand yet.
-- **Unknown is not empty.** Undeclared pages are air to GI's rays, so sky
-  leaks through geometry a host has not loaded. A host-declared known region
-  (or known-empty pages) would let rays stop at unknown space instead of
-  counting it as sky. This changes light at the edge of every loaded world:
-  design what unknown space contributes before implementing it.
+- **Geometry demand: from GI's own rays (0.3).** The 0.2
+  ranking (distance from the cameras, sun shadow columns) was reasoned and
+  never qualified. 0.3 replaced it with the undeclared pages GI's rays
+  reached, weighted by the light that depended on them, each with the
+  rays' heading for lookahead. Demand is opt-in and a hint: pacing and
+  lookahead are the host's. The engine follows it through its ambient
+  lane, and the BVW connector through `with_demand()`, which generates
+  the requested pages from BVW's generator. Design and measurements:
+  [demand design](demand-design.md). Open: accuracy against a fully
+  loaded reference.
+- **Unknown is not empty (0.3: declared emptiness).** Undeclared pages
+  are unknown. A ray that crosses unknown space toward declared geometry
+  is dropped, and one with nothing declared beyond it counts as sky.
+  `VoxelGiInput::pages_empty` declares space the host knows is empty, and
+  rays cross it as air. What unknown space should contribute at the edge
+  of a loaded world is still open.
 - **The far tier under jittered visibility.** The engine's far records
   jitter each pixel's sample, so a far pixel shows a different face each
   time it is traced. Face lookups stay valid, but on its 4 km terrain at
