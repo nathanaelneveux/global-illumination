@@ -21,6 +21,13 @@ The crates share one version. The format follows
   now a share of GI's traced light, so all requests together sum to about
   1 at most.
 
+### Removed
+
+- `bevy_voxel_gi_bvw::GiFallbackVoxel`. Pages no chunk covers come from
+  BVW's own generator (`voxel_lookup_delegate`), for the chunk BVW would
+  generate there at the level of detail `chunk_lod` gives it. Delete your
+  `impl GiFallbackVoxel`.
+
 ### Added
 
 - `VoxelGiInput::pages_empty` and `pages_unknown`: declare boxes of empty

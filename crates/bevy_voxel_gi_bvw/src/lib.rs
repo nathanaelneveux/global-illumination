@@ -17,17 +17,6 @@ use bevy_voxel_world::prelude::*;
 use std::marker::PhantomData;
 use std::sync::Arc;
 
-/// Positions no published chunk covers come from the world's own generator
-/// when it has one. The default treats them as air. A coarse chunk's voxels
-/// cover their whole block, even on resampling; the generator must not
-/// replace the space between its samples.
-pub trait GiFallbackVoxel {
-    /// The voxel at `position` where no published chunk has one; `Unset` is air.
-    fn fallback_voxel(&self, _position: IVec3) -> WorldVoxel<u8> {
-        WorldVoxel::Unset
-    }
-}
-
 /// The coarsest BVW level GI traces: a level-5 chunk spans 32³ GI pages,
 /// one voxel sample each. Coarser chunks are left out of GI's world.
 pub const MAX_GI_LOD: LodLevel = 5;
@@ -43,7 +32,7 @@ impl<C> Default for VoxelGiBvwPlugin<C> {
 
 impl<C> Plugin for VoxelGiBvwPlugin<C>
 where
-    C: VoxelWorldConfig<MaterialIndex = u8> + GiFallbackVoxel + Resource + Clone,
+    C: VoxelWorldConfig<MaterialIndex = u8> + Resource + Clone,
 {
     fn build(&self, app: &mut App) {
         assert_eq!(
@@ -299,6 +288,10 @@ fn forward_chunk_events<C>(
 struct BvwSource<C: VoxelWorldConfig<MaterialIndex = u8>> {
     chunks: Arc<ChunkLookup>,
     voxels: Arc<dyn Fn(IVec3) -> WorldVoxel<u8> + Send + Sync>,
+    /// BVW's generator (`voxel_lookup_delegate`).
+    generator: Arc<VoxelLookupDelegate<u8>>,
+    /// BVW's cameras, for the level of detail of pages no chunk covers.
+    cameras: Arc<[Vec3]>,
     config: C,
 }
 
@@ -312,34 +305,62 @@ fn solid(voxel: WorldVoxel<u8>) -> GiVoxel {
 
 impl<C> VoxelSource for BvwSource<C>
 where
-    C: VoxelWorldConfig<MaterialIndex = u8> + GiFallbackVoxel + Send + Sync + 'static,
+    C: VoxelWorldConfig<MaterialIndex = u8> + Send + Sync + 'static,
 {
     /// What BVW draws is authoritative: a page a published chunk covers is
     /// that chunk as drawn, sampled or resampled alike. BVW's writes reach GI
     /// when it republishes the chunk (as `page_loaded`), and the exact edits
-    /// `BvwVoxelEdits::set_voxel` reports apply at once over it.
+    /// `BvwVoxelEdits::set_voxel` reports apply at once over it. A page no
+    /// chunk covers is generated as BVW would generate it there.
     fn sample_page(&self, page: IVec3) -> PageSample {
-        let fallback = |position| self.config.fallback_voxel(position);
         match finest_published(page, &*self.chunks) {
-            Some(chunk) => sample_chunk(page, &chunk, fallback),
-            None => uncovered_page(page, &*self.voxels, fallback),
+            Some(chunk) => sample_chunk(page, &chunk),
+            None => {
+                let level = generation_level(&self.config, page, &self.cameras);
+                generated_page(
+                    ChunkKey::containing_chunk(page, level),
+                    page,
+                    self.config.chunk_meshing_shape(level),
+                    &*self.voxels,
+                    &self.generator,
+                )
+            }
         }
     }
 }
 
-/// A page no published chunk covers, from the world's lookup (BVW's writes
-/// and fill hints), then the generator.
-fn uncovered_page(
+/// The level of detail BVW would give a chunk at `page` for its nearest
+/// camera, at most `MAX_GI_LOD`.
+fn generation_level<C: VoxelWorldConfig>(config: &C, page: IVec3, cameras: &[Vec3]) -> LodLevel {
+    cameras
+        .iter()
+        .map(|&camera| config.chunk_lod(page, None, camera))
+        .min()
+        .unwrap_or(0)
+        .min(MAX_GI_LOD)
+}
+
+/// A page no published chunk covers, as BVW would generate the chunk `key`
+/// over it and mesh it at `shape`: the world's lookup (BVW's writes and fill
+/// hints) first, then the generator, which BVW makes per chunk.
+fn generated_page(
+    key: ChunkKey,
     page: IVec3,
+    shape: UVec3,
     voxels: &dyn Fn(IVec3) -> WorldVoxel<u8>,
-    fallback: impl Fn(IVec3) -> WorldVoxel<u8>,
+    generator: &VoxelLookupDelegate<u8>,
 ) -> PageSample {
-    dense_page(page, |position| {
+    let lookup = std::cell::RefCell::new(generator(key.position, key.lod_level, None));
+    let at = |position| {
         solid(match voxels(position) {
-            WorldVoxel::Unset => fallback(position),
+            WorldVoxel::Unset => lookup.borrow_mut()(position, None),
             voxel => voxel,
         })
-    })
+    };
+    match sample_spacing(key, shape) {
+        Some(spacing) => coarse_page(page, spacing.min(CHUNK), at),
+        None => dense_page(page, at),
+    }
 }
 
 const CHUNK: u32 = bevy_voxel_gi::VOXEL_GI_PAGE_EDGE;
@@ -386,15 +407,12 @@ fn sample_spacing(key: ChunkKey, shape: UVec3) -> Option<u32> {
 /// GI's page from a published chunk: what BVW draws. A level-L chunk's
 /// sample covers a block `1 << L` voxels wide (with the default shapes), so
 /// the page is strided by that, up to one cell per page.
-fn sample_chunk(
-    page: IVec3,
-    chunk: &impl ChunkView,
-    fallback: impl Fn(IVec3) -> WorldVoxel<u8>,
-) -> PageSample {
+fn sample_chunk(page: IVec3, chunk: &impl ChunkView) -> PageSample {
     if chunk.is_empty() {
         return PageSample::air();
     }
-    let at = |position| solid(chunk.voxel(position).unwrap_or_else(|| fallback(position)));
+    // Every voxel inside the chunk has a drawn one.
+    let at = |position| chunk.voxel(position).map_or(GiVoxel::AIR, solid);
     match sample_spacing(chunk.key(), chunk.mesh_shape()) {
         Some(spacing) => coarse_page(page, spacing.min(CHUNK), at),
         None => dense_page(page, at),
@@ -406,16 +424,23 @@ fn refresh_source<C>(
     input: Res<VoxelGiInput>,
     world: VoxelWorld<C>,
     config: Res<C>,
+    cameras: Query<&GlobalTransform, With<VoxelWorldCamera<C>>>,
     mut source: ResMut<VoxelGiSource>,
+    mut generator: Local<Option<Arc<VoxelLookupDelegate<u8>>>>,
 ) where
-    C: VoxelWorldConfig<MaterialIndex = u8> + GiFallbackVoxel + Resource + Clone,
+    C: VoxelWorldConfig<MaterialIndex = u8> + Resource + Clone,
 {
     if source.get().is_some() && !input.is_changed() && !config.is_changed() {
         return;
     }
+    if generator.is_none() || config.is_changed() {
+        *generator = Some(Arc::new(config.voxel_lookup_delegate()));
+    }
     source.set(BvwSource {
         chunks: published_chunks(&world),
         voxels: world.get_voxel_fn(),
+        generator: Arc::clone(generator.as_ref().unwrap()),
+        cameras: cameras.iter().map(GlobalTransform::translation).collect(),
         config: config.clone(),
     });
 }
@@ -432,7 +457,6 @@ mod tests {
         type MaterialIndex = u8;
         type ChunkUserBundle = ();
     }
-    impl GiFallbackVoxel for TestWorld {}
 
     /// A published chunk whose voxel at a position is `voxel(position)`,
     /// sampled like BVW's: one value per block of its sample spacing.
@@ -680,7 +704,7 @@ mod tests {
                 .for_each(|p| expected.page_loaded(p));
         }
         assert_eq!(input, expected);
-        let sample = sample_chunk(IVec3::ONE, &coarse, |_| WorldVoxel::Unset);
+        let sample = sample_chunk(IVec3::ONE, &coarse);
         assert_eq!(sample.stride(), 4, "a level-2 chunk samples every 4 voxels");
     }
 
@@ -703,7 +727,7 @@ mod tests {
         for (lod, stride) in [(0, 1), (1, 2), (2, 4), (5, 32)] {
             let chunk = FakeChunk::new(IVec3::new(-32, 0, 0), lod);
             let page = IVec3::new(-32, 0, 0) + IVec3::X * (chunk.key.extent() - 1);
-            let sample = sample_chunk(page, &chunk, |_| unreachable!());
+            let sample = sample_chunk(page, &chunk);
             assert_eq!(sample.stride(), stride, "level {lod}");
             let origin = page * 32;
             for x in [0, 5, 31] {
@@ -721,10 +745,7 @@ mod tests {
             ..FakeChunk::new(IVec3::ZERO, 0)
         };
         assert_eq!(sample_spacing(odd.key, odd.shape), None);
-        assert_eq!(
-            sample_chunk(IVec3::ZERO, &odd, |_| unreachable!()).stride(),
-            1
-        );
+        assert_eq!(sample_chunk(IVec3::ZERO, &odd).stride(), 1);
     }
 
     #[test]
@@ -785,6 +806,8 @@ mod tests {
                 p if p == drawn_edit => WorldVoxel::Solid(4),
                 _ => WorldVoxel::Air,
             }),
+            generator: Arc::new(Box::new(|_, _, _| unreachable!())),
+            cameras: Arc::new([]),
             config: TestWorld,
         };
         for published in [false, true] {
@@ -810,7 +833,7 @@ mod tests {
     }
 
     #[test]
-    fn uncovered_pages_use_authoritative_values_then_the_generator() {
+    fn uncovered_pages_use_the_world_lookup_then_bvws_generator() {
         let voxels = |p: IVec3| {
             if p == IVec3::ONE {
                 WorldVoxel::Air
@@ -818,8 +841,75 @@ mod tests {
                 WorldVoxel::Unset
             }
         };
-        let page = uncovered_page(IVec3::ZERO, &voxels, |_| WorldVoxel::Solid(7));
-        assert_eq!(stored_voxel(&page, UVec3::ONE), WorldVoxel::Air);
-        assert_eq!(stored_voxel(&page, UVec3::ZERO), WorldVoxel::Solid(7));
+        let made = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = Arc::clone(&made);
+        let generator: VoxelLookupDelegate<u8> = Box::new(move |position, lod, previous| {
+            log.lock()
+                .unwrap()
+                .push((position, lod, previous.is_none()));
+            Box::new(|p, _| WorldVoxel::Solid(p.x.rem_euclid(200) as u8))
+        });
+        let shape = UVec3::splat(34);
+        let page = generated_page(
+            ChunkKey::new(IVec3::ZERO, 0),
+            IVec3::ZERO,
+            shape,
+            &voxels,
+            &generator,
+        );
+        assert_eq!(page.stride(), 1);
+        assert_eq!(
+            stored_voxel(&page, UVec3::ONE),
+            WorldVoxel::Air,
+            "the world's lookup first"
+        );
+        assert_eq!(
+            stored_voxel(&page, UVec3::new(5, 0, 0)),
+            WorldVoxel::Solid(5)
+        );
+        // A page inside a level-2 chunk is generated for that chunk, at its
+        // spacing: one voxel every 4.
+        let page = generated_page(
+            ChunkKey::containing_chunk(IVec3::new(5, 1, 2), 2),
+            IVec3::new(5, 1, 2),
+            shape,
+            &voxels,
+            &generator,
+        );
+        assert_eq!(page.stride(), 4);
+        assert_eq!(
+            stored_voxel(&page, UVec3::new(4, 0, 0)),
+            WorldVoxel::Solid(164)
+        );
+        assert_eq!(
+            *made.lock().unwrap(),
+            [(IVec3::ZERO, 0, true), (IVec3::new(4, 0, 0), 2, true)],
+            "one generator per page, for the chunk BVW would make there"
+        );
+    }
+
+    #[derive(Resource, Clone, Default)]
+    struct LodWorld;
+    impl VoxelWorldConfig for LodWorld {
+        type MaterialIndex = u8;
+        type ChunkUserBundle = ();
+        fn chunk_lod(&self, chunk: IVec3, _: Option<LodLevel>, camera: Vec3) -> LodLevel {
+            (chunk.as_vec3().distance(camera / 32.0) / 4.0) as LodLevel
+        }
+    }
+
+    #[test]
+    fn generated_pages_take_the_nearest_cameras_level_up_to_the_gi_limit() {
+        let page = IVec3::new(12, 0, 0);
+        assert_eq!(generation_level(&LodWorld, page, &[]), 0);
+        assert_eq!(generation_level(&LodWorld, page, &[Vec3::ZERO]), 3);
+        assert_eq!(
+            generation_level(&LodWorld, page, &[Vec3::ZERO, Vec3::new(320.0, 0.0, 0.0)]),
+            0
+        );
+        assert_eq!(
+            generation_level(&LodWorld, page * 10, &[Vec3::ZERO]),
+            MAX_GI_LOD
+        );
     }
 }

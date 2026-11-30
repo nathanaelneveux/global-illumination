@@ -24,8 +24,7 @@ bevy_voxel_world = "0.19"
 ```
 
 If you already have a world, keep its `VoxelWorldConfig` and voxel generator.
-Implement `GiFallbackVoxel` for the config, then add `VoxelGiPlugin` and
-`VoxelGiBvwPlugin` **before** the world plugin. The connector registers the
+Add `VoxelGiPlugin` and `VoxelGiBvwPlugin` **before** the world plugin. The connector registers the
 material type that BVW needs when it starts. Pass a prepared texture array
 to `material_template` and give the result to `with_material`.
 
@@ -43,9 +42,7 @@ use bevy::{
     render::render_resource::{Extent3d, TextureDimension, TextureFormat},
 };
 use bevy_voxel_gi::{MaterialTransport, VoxelGiCamera, VoxelGiMaterials, VoxelGiPlugin};
-use bevy_voxel_gi_bvw::{
-    GiFallbackVoxel, VoxelGiBvwPlugin, material_template, prepare_texture_array,
-};
+use bevy_voxel_gi_bvw::{VoxelGiBvwPlugin, material_template, prepare_texture_array};
 use bevy_voxel_world::prelude::*;
 
 const STONE: u8 = 0;
@@ -77,9 +74,6 @@ impl VoxelWorldConfig for MyWorld {
         })
     }
 }
-
-// Loaded chunks supply the platform. Treat positions outside them as air.
-impl GiFallbackVoxel for MyWorld {}
 
 fn main() {
     let mut app = App::new();
@@ -182,8 +176,7 @@ voxel per sample block. While BVW swaps detail levels, GI follows the finer
 chunk until the coarser one has fully replaced it. Chunks above level 5
 (`MAX_GI_LOD`) are left out of GI's world.
 
-Within a loaded page, where the chunk has no voxel, the connector asks
-`GiFallbackVoxel`; the default answers air. Chunks that `chunk_fill_hint`
+Chunks that `chunk_fill_hint`
 keeps from spawning never load, so GI treats them as air. That is right
 for empty chunks, but light passes through a chunk hinted solid.
 

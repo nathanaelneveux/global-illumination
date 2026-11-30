@@ -217,6 +217,8 @@ impl PrototypeWorld {
         self.config.voxel_texture_layers
     }
 
+    /// The generator as one lookup: the reference for the chunk delegate.
+    #[cfg(test)]
     pub fn generated_voxel(&self, position: IVec3) -> WorldVoxel<MaterialIndex> {
         if let Some(voxel) = self.scene.voxel(position) {
             return voxel;
@@ -238,13 +240,6 @@ impl PrototypeWorld {
 
     fn matches_config(&self, config: &PrototypeConfig) -> bool {
         &self.config == config
-    }
-}
-
-/// GI samples unmaterialized voxels from the same generator BVW uses.
-impl bevy_voxel_gi_bvw::GiFallbackVoxel for PrototypeWorld {
-    fn fallback_voxel(&self, position: IVec3) -> WorldVoxel<MaterialIndex> {
-        self.generated_voxel(position)
     }
 }
 
