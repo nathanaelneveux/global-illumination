@@ -90,6 +90,18 @@ pub fn far_streaming() -> Option<u32> {
         .map(|chunks| chunks.clamp(SPAWNING_DISTANCE, 96))
 }
 
+/// Demand lab test: `VOXEL_GI_LAB_DEMAND=1` unloads chunks out of view, as
+/// BVW does by default, and has the connector follow GI's demand for the
+/// geometry its light still reaches. `VOXEL_GI_LAB_DEMAND=view` unloads
+/// out of view without demand, the control.
+pub fn lab_demand() -> Option<bool> {
+    match std::env::var("VOXEL_GI_LAB_DEMAND").as_deref() {
+        Ok("1") => Some(true),
+        Ok("view") => Some(false),
+        _ => None,
+    }
+}
+
 /// Fog and shadow distance: the edge of what streams.
 pub fn terrain_view_distance() -> f32 {
     if ScenePreset::current() == ScenePreset::Lod {
@@ -306,7 +318,7 @@ impl VoxelWorldConfig for PrototypeWorld {
     /// relights a corner when the camera returns (`house`). The LoD flight
     /// streams 200 chunks and keeps unloading out of view, as 0.17 did there.
     fn chunk_despawn_strategy(&self) -> ChunkDespawnStrategy {
-        if self.scene == ScenePreset::Lod {
+        if self.scene == ScenePreset::Lod || lab_demand().is_some() {
             ChunkDespawnStrategy::FarAwayOrOutOfView
         } else {
             ChunkDespawnStrategy::FarAway
