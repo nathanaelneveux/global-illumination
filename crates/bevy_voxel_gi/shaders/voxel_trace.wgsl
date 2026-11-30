@@ -130,7 +130,6 @@ fn trace_footprints(@builtin(global_invocation_id) id: vec3<u32>) {
     let diagonal = length(hi - lo);
     let spacing = diagonal / f32(grid);
     let offset = (vec2(f32(local % grid), f32(local / grid)) + 0.5) * spacing - 0.5 * diagonal;
-    let w = vec3(0.2126, 0.7152, 0.0722);
     let reach = params.extra.y;
     let base = e * 8u;
     var flux = 0.0;
@@ -158,7 +157,7 @@ fn trace_footprints(@builtin(global_invocation_id) id: vec3<u32>) {
             || length(hit.position - start) < 0.02 { continue; }
         // Reflected power through the tube: irradiance across its section
         // (perpendicular to the light, so no cosine) times the albedo.
-        flux += dot(color, w) * dot(materials[hit.material].diffuse.rgb, w) * spacing * spacing;
+        flux += dot(color, LUMINANCE) * dot(materials[hit.material].diffuse.rgb, LUMINANCE) * spacing * spacing;
         // Per component: naga's Metal output mis-sizes packed int3 arithmetic.
         let p = vec3(u32(hit.voxel.x + FOOTPRINT_BIAS), u32(hit.voxel.y + FOOTPRINT_BIAS),
             u32(hit.voxel.z + FOOTPRINT_BIAS));

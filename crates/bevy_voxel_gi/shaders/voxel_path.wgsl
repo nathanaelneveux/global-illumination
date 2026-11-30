@@ -100,7 +100,7 @@ fn note_demand(region: vec3<i32>, weight: f32, channel: u32, direction: vec3<f32
     atomicAdd(&demand_tally[0], 1u);
 }
 fn luminance(value: vec3<f32>) -> f32 {
-    return dot(value, vec3(0.2126, 0.7152, 0.0722));
+    return dot(value, LUMINANCE);
 }
 
 struct CachedEnergy { found: bool, value: vec4<f32> }

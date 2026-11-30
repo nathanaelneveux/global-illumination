@@ -163,12 +163,11 @@ fn accumulate(@builtin(global_invocation_id) id: vec3<u32>) {
     let physical = bitcast<f32>(settings.display.w);
     let change = select(0.0, pending, (state[base + 1u].y & 0x80000000u) != 0u);
     if physical > 0.0 && fresh_count > 0u && change > 0.0 {
-        let w = vec3(0.2126, 0.7152, 0.0722);
         let old_mean = bitcast<vec4<f32>>(state[base]).rgb;
         let old_variance = max(bitcast<vec4<f32>>(state[base + 2u]).rgb - old_mean * old_mean, vec3(0.0));
         let fresh_mean = bitcast<vec4<f32>>(output[result]).rgb;
         let fresh_variance = max(bitcast<vec4<f32>>(output[result + 2u]).rgb - fresh_mean * fresh_mean, vec3(0.0));
-        let variance = select(dot(w, old_variance), dot(w, fresh_variance), dot(w, old_mean) < 0.05 * change);
+        let variance = select(dot(LUMINANCE, old_variance), dot(LUMINANCE, fresh_variance), dot(LUMINANCE, old_mean) < 0.05 * change);
         let keep = physical * variance / (change * change);
         previous_count = min(previous_count, u32(min(keep, 65536.0)));
         // The change is consumed now: a rollback of this merge restores the
@@ -335,23 +334,14 @@ fn apply_events(@builtin(global_invocation_id) id: vec3<u32>) {
 // (c sigma^2 / D^2 below its count), or was the face dark relative to it?
 fn binds(slot: u32, change: f32) -> bool {
     let base = slot * 9u;
-    let w = vec3(0.2126, 0.7152, 0.0722);
     let mean = bitcast<vec4<f32>>(state[base]).rgb;
     let variance = max(bitcast<vec4<f32>>(state[base + 2u]).rgb - mean * mean, vec3(0.0));
-    let lit = dot(w, mean) >= 0.05 * change;
-    let keep = bitcast<f32>(settings.display.w) * dot(w, variance) / max(change * change, 1e-30);
+    let lit = dot(LUMINANCE, mean) >= 0.05 * change;
+    let keep = bitcast<f32>(settings.display.w) * dot(LUMINANCE, variance) / max(change * change, 1e-30);
     return !lit || keep < f32(state[base + 1u].y & 0x7fffffffu);
 }
 
-fn pcg(value: u32) -> u32 {
-    let mixed = value * 747796405u + 2891336453u;
-    let word = ((mixed >> ((mixed >> 28u) + 4u)) ^ mixed) * 277803737u;
-    return (word >> 22u) ^ word;
-}
-
-fn hash_voxel(voxel: vec3<i32>) -> u32 {
-    return pcg(pcg(pcg(bitcast<u32>(voxel.x)) ^ bitcast<u32>(voxel.y)) ^ bitcast<u32>(voxel.z));
-}
+// #include voxel_common.wgsl
 
 // The face index (voxel_trace.wgsl cached_energy): a face's slot or none.
 fn face_slot(voxel: vec3<i32>, face: u32) -> u32 {
@@ -386,7 +376,6 @@ fn measure_edits(@builtin(global_invocation_id) id: vec3<u32>) {
     let local = t - a.y;
     let offset = vec3(local % size.x, (local / size.x) % size.y, local / (size.x * size.y));
     let p = bitcast<vec3<i32>>(measures[e * 3u + 1u].xyz) + vec3<i32>(offset);
-    let w = vec3(0.2126, 0.7152, 0.0722);
     var brightest = 0.0;
     var observed = false;
     for (var face = 0u; face < 6u; face += 1u) {
@@ -397,7 +386,7 @@ fn measure_edits(@builtin(global_invocation_id) id: vec3<u32>) {
         let base = slot * 9u;
         if (state[base + 1u].y & 0x7fffffffu) == 0u { continue; }
         observed = true;
-        let incident = dot(w, bitcast<vec4<f32>>(state[base]).rgb) + dot(w, bitcast<vec4<f32>>(state[base + 4u]).rgb);
+        let incident = dot(LUMINANCE, bitcast<vec4<f32>>(state[base]).rgb) + dot(LUMINANCE, bitcast<vec4<f32>>(state[base + 4u]).rgb);
         let light = material_light[identity.w >> 16u];
         brightest = max(brightest, light.x * incident + light.y);
     }

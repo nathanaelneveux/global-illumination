@@ -31,14 +31,7 @@ fn face_index_of(normal: vec3<f32>) -> u32 {
     return 6u;
 }
 
-fn pcg(value: u32) -> u32 {
-    let state = value * 747796405u + 2891336453u;
-    let word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
-    return (word >> 22u) ^ word;
-}
-fn hash_voxel(voxel: vec3<i32>) -> u32 {
-    return pcg(pcg(pcg(bitcast<u32>(voxel.x)) ^ bitcast<u32>(voxel.y)) ^ bitcast<u32>(voxel.z));
-}
+// #include voxel_common.wgsl
 fn lookup_region(coordinate: vec3<i32>) -> u32 {
     var slot = hash_voxel(coordinate) & params.counts.z;
     for (var attempt = 0u; attempt < 32u; attempt += 1u) {

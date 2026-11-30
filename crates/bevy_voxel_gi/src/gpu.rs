@@ -28,7 +28,11 @@ static SHADER: std::sync::LazyLock<String> =
     std::sync::LazyLock::new(|| compose(include_str!("../shaders/voxel_trace.wgsl")));
 
 /// The fragments a shader can include with a `// #include <name>` line.
-const FRAGMENTS: [(&str, &str); 7] = [
+const FRAGMENTS: [(&str, &str); 8] = [
+    (
+        "voxel_common.wgsl",
+        include_str!("../shaders/voxel_common.wgsl"),
+    ),
     (
         "voxel_path.wgsl",
         include_str!("../shaders/voxel_path.wgsl"),

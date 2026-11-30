@@ -1,6 +1,7 @@
 //! Worker-owned stable face slots. Allocation identity is distinct from scene
 //! freshness: unrelated streaming never resets a measurement. Geometry removal
 //! retires only affected regions; recycled slots are initialized before use.
+use super::super::color::LUMINANCE;
 use super::super::world::{AIR, FACE_OFFSETS, REGION_EDGE};
 use super::*;
 use bevy::platform::collections::{HashMap, HashSet};
@@ -806,11 +807,10 @@ impl ResidentAccumulator {
         context: &GpuTransportDevice,
         materials: &VoxelGiMaterials,
     ) -> Result<(), String> {
-        let w = Vec3::new(0.2126, 0.7152, 0.0722);
         let values: Vec<[f32; 2]> = (0..=u8::MAX)
             .map(|i| {
                 let m = materials.get(i);
-                [w.dot(m.diffuse), w.dot(m.emission)]
+                [LUMINANCE.dot(m.diffuse), LUMINANCE.dot(m.emission)]
             })
             .collect();
         if values != self.material_light_values {
@@ -2276,10 +2276,7 @@ mod tests {
             (IVec3::new(8, 4, 8), IVec3::new(10, 4, 10), 4)
         );
         // Nine voxels of white sunlight reflected by the floor's albedo.
-        let albedo = materials
-            .get(2)
-            .diffuse
-            .dot(Vec3::new(0.2126, 0.7152, 0.0722));
+        let albedo = materials.get(2).diffuse.dot(LUMINANCE);
         assert!(
             (flux - 9.0 * albedo).abs() <= 0.25 * 9.0 * albedo,
             "{flux} vs {}",
@@ -2441,7 +2438,6 @@ mod tests {
         assert!(events[0].urgent[0]);
         // The CPU statement of the measurement: the brightest outgoing
         // luminance (albedo times incident, plus emission) within one voxel.
-        let w = Vec3::new(0.2126, 0.7152, 0.0722);
         let light = |base: usize| {
             let v = |o: usize| {
                 Vec3::new(
@@ -2451,7 +2447,7 @@ mod tests {
                 )
             };
             if before[base + 5] & 0x7fff_ffff > 0 {
-                w.dot(v(base)) + w.dot(v(base + 16))
+                LUMINANCE.dot(v(base)) + LUMINANCE.dot(v(base + 16))
             } else {
                 0.0
             }
@@ -2462,8 +2458,10 @@ mod tests {
         for (key, slot) in &resident.slots {
             if (key.0 - edit).abs().max_element() <= 1 {
                 let base = slot.index as usize * (RECORD_BYTES / 4);
-                brightest =
-                    brightest.max(w.dot(material.diffuse) * light(base) + w.dot(material.emission));
+                brightest = brightest.max(
+                    LUMINANCE.dot(material.diffuse) * light(base)
+                        + LUMINANCE.dot(material.emission),
+                );
             }
         }
         assert!(brightest > 0.0);
@@ -2504,9 +2502,9 @@ mod tests {
                 )
             };
             let mean = v(base);
-            let variance = w.dot((v(base + 8) - mean * mean).max(Vec3::ZERO));
+            let variance = LUMINANCE.dot((v(base + 8) - mean * mean).max(Vec3::ZERO));
             let count = (before[base + 5] & 0x7fff_ffff) as f32;
-            let binds = w.dot(mean) < 0.05 * change || variance / (change * change) < count;
+            let binds = LUMINANCE.dot(mean) < 0.05 * change || variance / (change * change) < count;
             let expected = d2 <= 64.0 * 64.0 && binds;
             let marked = meta[(slot.index * META_WORDS + 11) as usize] & 0x4000_0000 != 0;
             // Single-precision boundary cases may differ; none in this fixture.
