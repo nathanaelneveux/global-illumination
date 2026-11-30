@@ -80,7 +80,6 @@ pub(super) struct ResidentAccumulator {
     pub(super) events: Vec<super::super::retention::RetentionEvent>,
     event_bytes: Vec<u8>,
     event_count: u32,
-    publish_view_changes: bool,
     pub(super) view_changes: Vec<super::view::ViewChange>,
     measure_bytes: Vec<u8>,
     measure_entries: u32,
@@ -237,7 +236,6 @@ impl ResidentAccumulator {
             events: Vec::new(),
             event_bytes: Vec::new(),
             event_count: 0,
-            publish_view_changes: false,
             view_changes: Vec::new(),
             measure_bytes: Vec::new(),
             measure_entries: 0,
@@ -594,7 +592,6 @@ impl ResidentAccumulator {
         }
         self.seeds.upload(device, queue, &self.seed_bytes)?;
         self.events.append(&mut work.retention_events);
-        self.publish_view_changes = work.view_transport;
         let footprints = if self.trace_footprints {
             plan_footprints(&mut self.events)
         } else {
@@ -921,11 +918,8 @@ impl ResidentAccumulator {
         count: usize,
         timestamps: Option<&wgpu::QuerySet>,
     ) {
-        let view_event_count = if self.publish_view_changes {
-            self.event_count
-        } else {
-            0
-        };
+        // Read before the retention pass below consumes the events.
+        let view_event_count = self.event_count;
         let bindings = cached_bindings(
             &mut self.prepare_bindings,
             device,

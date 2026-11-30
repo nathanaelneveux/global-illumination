@@ -156,10 +156,7 @@ fn cacheless_retention_publishes_even_when_geometry_and_sources_are_unchanged() 
     )];
     tracer.queue_retention(&mut events);
     let (scene, sources, _) = super::tests::open_floor_fixture();
-    let mut work = TraceWork {
-        view_transport: true,
-        ..default()
-    };
+    let mut work = TraceWork::default();
     assert!(
         tracer
             .submit_compact(
@@ -390,7 +387,6 @@ fn edit_flux_distinguishes_missing_cache_support_from_observed_darkness() {
             },
         );
         let mut work = TraceWork {
-            view_transport: true,
             retention_events: vec![event],
             ..default()
         };

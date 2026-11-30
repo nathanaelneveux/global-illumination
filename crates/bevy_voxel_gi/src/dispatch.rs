@@ -90,7 +90,6 @@ pub(super) fn start_trace_task(
         TraceWork::default()
     };
     selected.transport = runtime.transport;
-    selected.view_transport = true;
     selected.demand = demand.is_some();
     selected.shared_view_cache = settings.cache_radius().is_some();
     selected.response_seconds = settings.display_response_seconds();
