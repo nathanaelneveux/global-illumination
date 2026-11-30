@@ -34,6 +34,12 @@ The crates share one version. The format follows
 - `VoxelGiInput::pages_empty` and `pages_unknown`: declare boxes of empty
   space, which GI's rays cross as air and demand never requests.
 
+### Fixed
+
+- An exact edit (`edit_voxel`) inside a page declared with `pages_empty`
+  shows: the page is built as air plus its edits. It was stored but not
+  built until the page loaded.
+
 ## [0.2.0] - 2026-11-16
 
 ### Changed

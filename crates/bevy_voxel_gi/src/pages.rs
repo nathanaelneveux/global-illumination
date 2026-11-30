@@ -300,7 +300,8 @@ pub(super) fn ingest_input(
     for (voxel, material) in explicit_dirty.edits.drain() {
         let page = page_of(voxel);
         runtime.page_edits.insert(voxel, material);
-        if runtime.loaded_pages.contains(&page) {
+        // A page declared empty is built as air plus its exact edits.
+        if runtime.loaded_pages.contains(&page) || runtime.empty_pages.contains(&page) {
             runtime.dirty_pages.insert(page);
             runtime.dirty_voxels.insert(voxel);
             runtime.urgent_edit = true;
@@ -1086,6 +1087,22 @@ mod tests {
         assert_ne!(
             scene.regions[&IVec3::new(4, 0, 0)].uniform_material(),
             Some(AIR)
+        );
+        // An exact edit inside a declared page shows over its air.
+        app.world_mut()
+            .resource_mut::<VoxelGiInput>()
+            .edit_voxel(IVec3::new(33, 1, 1), GiVoxel::solid(2));
+        app.update();
+        let scene = built(&mut app);
+        assert_ne!(
+            scene.regions[&IVec3::new(2, 0, 0)].uniform_material(),
+            Some(AIR)
+        );
+        assert!(
+            app.world()
+                .resource::<VoxelGiRuntime>()
+                .empty_pages
+                .contains(&IVec3::X)
         );
         // Withdrawn: unknown again, so its regions leave the scene.
         app.world_mut()
