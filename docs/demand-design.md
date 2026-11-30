@@ -547,3 +547,38 @@ does not keep. Every policy choice comes from the world's own
   `tools/view_cache_quality.py`, plus frame-time tails. Success: demand
   closes most of the out-of-view relight that the default despawn opens,
   with fewer GI pages than FarAway.
+
+### Results (lab `house`, 2026-11-29)
+
+Commit `0ae210d` (follower `f3da49e`, BVW 0.19.3), 2560×1440 offscreen
+headless, M4, default settings, two runs per arm. `base` is the lab's
+`FarAway`; `view` unloads out of view as BVW does by default
+(`VOXEL_GI_LAB_DEMAND=view`); `demand` unloads out of view and follows
+demand (`VOXEL_GI_LAB_DEMAND=1`). FLIP from `tools/view_cache_quality.py`
+(ceiling crop); self change is how much the image still changes after the
+capture, not accuracy.
+
+| Arm | GI pages (max) | Return, 400 ms (self change) | Turned, 400 ms | Settled vs `base` | Cadence p99 |
+|---|---:|---:|---:|---:|---:|
+| base | 847 | 0.0034, 0.0035 | 0.0099, 0.0107 | 0.0017–0.0023 (repeat) | 27.7, 26.9 ms |
+| view | 410 | 0.0284, 0.0372 | 0.0116, 0.0123 | 0.0060–0.0079 | 27.5, 27.9 ms |
+| demand | 2,312 | 0.0115, 0.0105 | 0.0133, 0.0136 | 0.0101–0.0135 | 27.1, 27.2 ms |
+
+- **Return:** demand removes about three quarters of the relight that
+  out-of-view unloading causes (0.011 against 0.033; `FarAway` 0.0035).
+- **Turn:** slightly more change while settling (0.0135 against 0.010):
+  demanded pages arrive after BVW has loaded the new view.
+- **Settled image:** differs from `FarAway`'s by 0.010–0.013 FLIP, about
+  0.6% brighter, against 0.002 between `FarAway` repeats. GI's world now
+  holds pages BVW never spawned: the lab has no fill hints, so GI asked for
+  the open sky above the house page by page (most of the 2,312 pages; GI
+  geometry 2.45 MB against 1.01 MB) plus terrain BVW's spawning rays never
+  reached. Which image is closer to a fully loaded reference is not
+  measured.
+- **Cost:** no change in offscreen cadence; peak memory 1,029 MB against
+  1,010.
+
+Open: fill hints for the lab's sky would declare that open space empty in
+one round (and also change how BVW spawns there); a `FarAway` plus demand
+arm would separate the extra pages' effect on the settled image from the
+unloading.
