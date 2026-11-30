@@ -13,9 +13,17 @@ pub(super) struct EvidenceReadback {
     pending: Option<(Buffer, Arc<AtomicU8>)>,
     free: Option<Buffer>,
     last: Option<Instant>,
+    /// Demand was turned off: what the tally and a readback in flight hold
+    /// predates it.
+    stopped: bool,
 }
 
 impl EvidenceReadback {
+    /// Demand is off: the next [`Self::collect`] starts from a cleared tally.
+    pub(super) fn stop(&mut self) {
+        self.stopped = true;
+    }
+
     /// Delivers a finished readback to `out`, and starts the next one in
     /// `encoder` when the period has passed: copy the tally, then clear it.
     pub(super) fn collect(
@@ -25,6 +33,10 @@ impl EvidenceReadback {
         tally: &Buffer,
         out: &Mutex<Vec<Evidence>>,
     ) {
+        if std::mem::take(&mut self.stopped) {
+            self.pending = None;
+            encoder.clear_buffer(tally, 0, Some(TALLY_BYTES as u64));
+        }
         if let Some((buffer, ready)) = &self.pending {
             match ready.load(Ordering::Acquire) {
                 0 => return,

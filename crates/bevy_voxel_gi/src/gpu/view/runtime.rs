@@ -1236,10 +1236,11 @@ fn render_view(
             executed,
         );
     }
-    if let Some(evidence) = &evidence {
-        renderer
+    match &evidence {
+        Some(evidence) => renderer
             .evidence
-            .collect(&device, encoder, &scene.buffers[8], evidence);
+            .collect(&device, encoder, &scene.buffers[8], evidence),
+        None => renderer.evidence.stop(),
     }
     camera.previous_clip = Some(clip);
     camera.current = 1 - camera.current;
