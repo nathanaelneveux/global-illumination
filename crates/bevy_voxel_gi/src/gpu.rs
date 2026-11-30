@@ -1545,6 +1545,45 @@ pub(super) mod tests {
 
     #[test]
     #[ignore = "requires a native compute adapter"]
+    fn rays_from_a_face_on_the_declared_edge_tally_the_page_beyond() {
+        use super::super::{naadf::volume_len, world::PAGE_SIZE};
+        // One solid page: the floor's top face lies on the declared bounds'
+        // top, so its rays start just outside them and never enter.
+        let mut gpu = native_tracer();
+        let scene = Arc::new(TransportScene::with_page_delta(
+            &TransportScene::default(),
+            vec![(IVec3::ZERO, vec![1; volume_len(PAGE_SIZE)])],
+            &[],
+        ));
+        let probes = vec![SurfaceProbe::new(IVec3::new(16, 31, 16), 1 << 2)];
+        let mut work = TraceWork::from_probes(&probes);
+        work.demand = true;
+        gpu.trace_compact(
+            scene,
+            &TransportSources::default(),
+            &VoxelGiMaterials::default(),
+            &mut work,
+            256,
+            &Arc::new(EmissionDistribution::default()),
+        )
+        .unwrap();
+        let words = super::maintenance_tests::read_words(
+            &gpu.context,
+            &gpu.demand_tally.buffer,
+            crate::demand::TALLY_BYTES as u64,
+        );
+        let above: u32 = words[4..]
+            .chunks_exact(8)
+            .filter(|slot| {
+                slot[0] != 0 && crate::demand::unwrap_key(slot[0], IVec3::ZERO) == IVec3::Y
+            })
+            .map(|slot| slot[1])
+            .sum();
+        assert!(above > 0, "the unknown page above the edge is tallied");
+    }
+
+    #[test]
+    #[ignore = "requires a native compute adapter"]
     fn rays_cross_declared_air_and_hit_beyond() {
         use super::super::{
             naadf::volume_len,

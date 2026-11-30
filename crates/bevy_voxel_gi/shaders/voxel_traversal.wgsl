@@ -133,6 +133,20 @@ fn trace_domain(origin: vec3<f32>, direction: vec3<f32>, max_distance: f32, visi
     return trace_domain_limited(origin, direction, max_distance, visible_geometry, 2048u);
 }
 // As `trace_domain`, stopping after `max_steps` traversal steps with status 2.
+// Marks `region`, outside everything declared, for demand: as the gap a
+// `visible_geometry` ray crossed, or as the undeclared space a strict ray
+// stopped at (its status stays escaped).
+fn mark_outside(result: ptr<function, RayResult>, region: vec3<i32>, visible_geometry: bool) {
+    if visible_geometry {
+        if !gap_crossed {
+            gap_crossed = true;
+            gap_region = region;
+        }
+    } else {
+        (*result).material = UNDECLARED;
+        (*result).voxel = region;
+    }
+}
 fn trace_domain_limited(origin: vec3<f32>, direction: vec3<f32>, max_distance: f32, visible_geometry: bool, max_steps: u32) -> RayResult {
     var result: RayResult;
     gap_crossed = false;
@@ -141,9 +155,17 @@ fn trace_domain_limited(origin: vec3<f32>, direction: vec3<f32>, max_distance: f
     var normal = vec3(0.0);
     let minimum = vec3<f32>(params.minimum.xyz) * 16.0;
     let maximum = vec3<f32>(params.maximum.xyz + vec3(1)) * 16.0;
+    // A ray that never enters the declared bounds started just outside
+    // them, from a face on their edge: the space it starts in is unknown,
+    // so mark it for demand like the first page past the bounds.
+    let start = vec3<i32>(floor(origin)) >> vec3<u32>(4u);
+    let declared = all(params.minimum.xyz <= params.maximum.xyz) && max_distance > 0.0;
     for (var axis = 0u; axis < 3u; axis += 1u) {
         if abs(direction[axis]) <= 1e-8 {
-            if origin[axis] < minimum[axis] || origin[axis] > maximum[axis] { return result; }
+            if origin[axis] < minimum[axis] || origin[axis] > maximum[axis] {
+                if declared { mark_outside(&result, start, visible_geometry); }
+                return result;
+            }
             continue;
         }
         let first = (minimum[axis] - origin[axis]) / direction[axis];
@@ -155,7 +177,10 @@ fn trace_domain_limited(origin: vec3<f32>, direction: vec3<f32>, max_distance: f
         }
         far = min(far, max(first, second));
     }
-    if far < max(near, 0.0) { return result; }
+    if far < max(near, 0.0) {
+        if declared { mark_outside(&result, start, visible_geometry); }
+        return result;
+    }
     var distance = max(near, 0.0) + 0.001;
     var position = origin + direction * distance;
     // The ray ends at its reach or where it leaves the declared bounds.
@@ -177,15 +202,7 @@ fn trace_domain_limited(origin: vec3<f32>, direction: vec3<f32>, max_distance: f
                     let exit = advance_box(position, direction, region, vec3(0), vec3(0), 16.0);
                     outside = vec3<i32>(floor(position + direction * exit.w)) >> vec3<u32>(4u);
                 }
-                if visible_geometry {
-                    if !gap_crossed {
-                        gap_crossed = true;
-                        gap_region = outside;
-                    }
-                } else {
-                    result.material = UNDECLARED;
-                    result.voxel = outside;
-                }
+                mark_outside(&result, outside, visible_geometry);
             }
             return result;
         }
