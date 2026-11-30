@@ -26,8 +26,9 @@ unchanged. See "Migrating from 0.2" below.
 - GI's material looks up each fragment's voxel once for indirect light,
   sunlight and emission, and ray traversal has one loop shape for every
   level. On voxel_engine's terrain at 1440p on an Apple M4, the main
-  opaque pass fell from 7.2-7.3 ms to 6.1 ms, measured with Metal System
-  Trace after each change.
+  opaque pass fell from 7.2-7.3 ms to 6.1 ms. That figure chains Metal
+  System Trace measurements taken after each change, not one comparison
+  of 0.2 against 0.3.
 - `bevy_voxel_world` 0.19.3.
 - GI's shaders bind one more storage buffer per stage for demand's tally,
   with demand on or off. World-cache transport now needs 11 storage
@@ -35,12 +36,12 @@ unchanged. See "Migrating from 0.2" below.
 
 ### Added
 
-- `PageRequest` holds a requested `page`, its `need` and the `direction`
-  GI's rays were heading. `need` is a share of GI's traced light, for
-  comparing pages and budgeting. `PageRequest::pages_ahead()` walks the
-  pages past the request along `direction`, for looking ahead.
-  `PageRequest::new` builds one for tests. GI may add fields in a minor
-  release.
+- `PageRequest`, also in the prelude, holds a requested `page`, its `need`
+  and the `direction` GI's rays were heading. `need` is a share of GI's
+  traced light, for comparing pages and budgeting.
+  `PageRequest::pages_ahead()` walks the pages past the request along
+  `direction`, for looking ahead. `PageRequest::new` builds one for tests.
+  GI may add fields in a minor release.
 - `VoxelGiInput::pages_empty` declares a box of empty space, and
   `pages_unknown` withdraws it. GI's rays cross declared space as air, and
   demand never requests it. A box never overrides a loaded page. GI builds
@@ -97,7 +98,6 @@ unchanged. See "Migrating from 0.2" below.
 | `demand.cameras()`, `suns()`, `limit()`, `receiver_radius()` | Gone: GI ranks from its rays, so a host needs none of them |
 | `VoxelGiDemand::new(...)` in tests | `VoxelGiDemand::from_requests(generation, [PageRequest::new(page, need, direction)])` |
 | `impl GiFallbackVoxel for MyWorld` (BVW) | Delete it: the connector uses the world's `voxel_lookup_delegate` |
-| `VoxelGiBvwPlugin(PhantomData)` (BVW) | `VoxelGiBvwPlugin::<MyWorld>::default()`, unchanged from 0.2's docs |
 
 ## [0.2.0] - 2026-11-16
 

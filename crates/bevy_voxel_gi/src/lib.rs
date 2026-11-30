@@ -10,9 +10,10 @@
 //! | Install GI and provide a snapshot | [`VoxelGiPlugins`], [`prelude`], [`VoxelGiCamera`], [`VoxelGiSource::new`], [`VoxelSource`] |
 //! | Build a page at the mesh's resolution | [`PageSample`], [`dense_page`], [`coarse_page`], [page edge](VOXEL_GI_PAGE_EDGE) |
 //! | Declare page residency | [`page_loaded`](VoxelGiInput::page_loaded), [`page_unloaded`](VoxelGiInput::page_unloaded) |
+//! | Declare known empty space | [`pages_empty`](VoxelGiInput::pages_empty), [`pages_unknown`](VoxelGiInput::pages_unknown) |
 //! | Send a known edit | [`edit_voxel`](VoxelGiInput::edit_voxel), [tracked input](VoxelGiInput::tracked) |
 //! | Refresh from the source | [`page_changed`](VoxelGiInput::page_changed), [`resample_page`](VoxelGiInput::resample_page), [`mark_voxel`](VoxelGiInput::mark_voxel), [`mark_all_loaded`](VoxelGiInput::mark_all_loaded) |
-//! | Choose which pages to load | [`VoxelGiDemand`] |
+//! | Choose which pages to load | [`VoxelGiDemand`], [`PageRequest`], [`pages_ahead`](PageRequest::pages_ahead) |
 //!
 //! ### Materials and lights
 //!
@@ -141,10 +142,11 @@ impl bevy::app::PluginGroup for VoxelGiPlugins {
 /// The types most hosts use: `use bevy_voxel_gi::prelude::*;`.
 pub mod prelude {
     pub use crate::{
-        GiVoxel, MaterialTransport, PageSample, VoxelGiCamera, VoxelGiDemand, VoxelGiDisplay,
-        VoxelGiEmitter, VoxelGiEnvironment, VoxelGiInput, VoxelGiMaterials, VoxelGiPlugin,
-        VoxelGiPlugins, VoxelGiQuality, VoxelGiSettings, VoxelGiSource, VoxelGiStandardMaterial,
-        VoxelGiStats, VoxelGiSystems, VoxelSource, coarse_page, dense_page, standard_material,
+        GiVoxel, MaterialTransport, PageRequest, PageSample, VoxelGiCamera, VoxelGiDemand,
+        VoxelGiDisplay, VoxelGiEmitter, VoxelGiEnvironment, VoxelGiInput, VoxelGiMaterials,
+        VoxelGiPlugin, VoxelGiPlugins, VoxelGiQuality, VoxelGiSettings, VoxelGiSource,
+        VoxelGiStandardMaterial, VoxelGiStats, VoxelGiSystems, VoxelSource, coarse_page,
+        dense_page, standard_material,
     };
 }
 

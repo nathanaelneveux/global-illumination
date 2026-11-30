@@ -435,9 +435,11 @@ does not pace it. Raw runs: `target/demand-rays/runs/rs*`.
   host could query generator bounds or coarse levels). GI does no
   lookahead of its own.
 - **`need` is a share in 0–1.** The mean of a page's path share and sun
-  share, so all requests together sum to about 1 at most and a connector
-  can stop at a cumulative share as well as at a count. The floor halves
-  with it (1e-5, the same pages). Requests stay capped at 1,024.
+  share, so a connector can stop at a cumulative share as well as at a
+  count. The floor halves with it (1e-5, the same pages). Requests stay
+  capped at 1,024. (Corrected in the 0.3.0 release review: a path can stop
+  at several pages, its own ray and each shadow ray, so needs can sum to
+  more than 1.)
 - **Backpressure is documented, not built:** `VoxelGiStats::geometry_pending`
   says GI has not taken in what was declared, so a ranking may still name
   pages just loaded.
