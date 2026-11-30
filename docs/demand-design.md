@@ -578,6 +578,18 @@ capture, not accuracy.
 - **Cost:** no change in offscreen cadence; peak memory 1,029 MB against
   1,010.
 
+Rerun after the 0.3.0 release review's fixes (`24de5ea`, tally fixes
+`f30b291`: far-tier paths no longer count toward need, a receiver's own
+shadow rays tally at weight 1, a page held empty returns to the generator),
+demand arm only, two runs, same machine and settings. GI geometry was
+identical (2,454,784 bytes in all four demand runs, before and after).
+Return self change 0.0120 and 0.0127 (0.0115 and 0.0105 before), turned
+0.0129 and 0.0138 (0.0133, 0.0136), settled against `base` 0.0095–0.0133,
+cadence p99 27.7 ms both, peak 1,034 and 1,021 MB. Against `view`'s
+0.028–0.037 return, demand still removes about 70% of the relight above
+`FarAway`'s 0.0035. On `house`, which has little far tier, the fixes do not
+change what is loaded. Runs: `target/bvw-demand/review.list`.
+
 Open: fill hints for the lab's sky would declare that open space empty in
 one round (and also change how BVW spawns there); a `FarAway` plus demand
 arm would separate the extra pages' effect on the settled image from the

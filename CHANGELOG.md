@@ -70,12 +70,10 @@ the `bevy_voxel_world` connector can follow it. Demand was unqualified in
   Other scene builds cost the change.
 - Demand is measured on voxel_engine's fixtures and the lab's `house`, not
   against a fully loaded reference. On the lab's `house`, `with_demand()`
-  removes about three quarters of the relight that out-of-view unloading
-  causes when the camera returns to a view. The settled image is about
-  0.6% brighter than with every chunk kept, because GI also holds sky and
-  terrain that BVW never spawned. These measurements predate the release
-  review's fixes to the demand tally (far-tier paths no longer count, and
-  a receiver's own shadow rays count at full weight).
+  removes about 70% of the relight that out-of-view unloading causes when
+  the camera returns to a view. The settled image is about 0.6% brighter
+  than with every chunk kept, because GI also holds sky and terrain that
+  BVW never spawned.
 - `bevy_voxel_gi_bvw`: without `chunk_fill_hint`, `with_demand()` asks
   for open sky one page at a time. A page it holds keeps the level of
   detail it was generated at until a chunk covers it or it leaves reach.
