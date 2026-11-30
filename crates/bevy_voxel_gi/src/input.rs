@@ -72,9 +72,13 @@ impl VoxelGiInput {
     /// Every page in the inclusive box (page coordinates) holds nothing.
     ///
     /// GI's demand never asks for empty space, and treats it as space light
-    /// crosses. Declare what you have proven empty, in boxes as large as
-    /// your proofs: chunks that generated empty, or regions your generator
-    /// knows are open. Empty pages cost GI one bit each, with no samples.
+    /// crosses. Declare what you have proven empty: chunks that generated
+    /// empty, or open space your generator knows about near your geometry.
+    /// GI builds each declared page as it builds a loaded page of air,
+    /// without sampling your source. Each page costs eight empty regions on
+    /// the CPU and GPU, and every page widens the bounds GI traces in, so a
+    /// box costs in proportion to its volume. Declare the space light
+    /// crosses near your world, not the whole sky.
     ///
     /// A box never overrides a loaded page: pages declared with
     /// [`Self::page_loaded`] keep their contents, so a coarse box may cover

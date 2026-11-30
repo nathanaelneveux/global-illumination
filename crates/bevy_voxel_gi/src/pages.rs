@@ -243,7 +243,7 @@ pub(super) fn ingest_input(
             }
             PageEvent::Resample => {
                 runtime.page_edits.0.remove(&page);
-                if runtime.loaded_pages.contains(&page) {
+                if runtime.loaded_pages.contains(&page) || runtime.empty_pages.contains(&page) {
                     runtime.dirty_pages.insert(page);
                     runtime.full_resample_pages.insert(page);
                 }
@@ -280,9 +280,16 @@ pub(super) fn ingest_input(
             }
         }
     }
+    // Dropping a page's edits rebuilds it: from the source, or as air for
+    // a page declared empty.
     if explicit_dirty.all_loaded {
         runtime.page_edits.0.clear();
-        let pages: Vec<_> = runtime.loaded_pages.iter().copied().collect();
+        let pages: Vec<_> = runtime
+            .loaded_pages
+            .iter()
+            .chain(runtime.empty_pages.iter())
+            .copied()
+            .collect();
         runtime.dirty_pages.extend(pages.iter().copied());
         runtime.full_resample_pages.extend(pages.iter().copied());
         explicit_dirty.all_loaded = false;
@@ -290,7 +297,7 @@ pub(super) fn ingest_input(
     for voxel in explicit_dirty.voxels.drain() {
         let page = page_of(voxel);
         runtime.page_edits.0.remove(&page);
-        if runtime.loaded_pages.contains(&page) {
+        if runtime.loaded_pages.contains(&page) || runtime.empty_pages.contains(&page) {
             runtime.dirty_pages.insert(page);
             runtime.full_resample_pages.insert(page);
             runtime.dirty_voxels.insert(voxel);
@@ -1104,6 +1111,25 @@ mod tests {
                 .empty_pages
                 .contains(&IVec3::X)
         );
+        // Dropping a declared page's edits builds it as air again.
+        let edited = IVec3::new(2, 0, 0);
+        let drops: [fn(&mut VoxelGiInput); 3] = [
+            |input| input.mark_voxel(IVec3::new(34, 1, 1)),
+            |input| input.resample_page(IVec3::X),
+            |input| input.mark_all_loaded(),
+        ];
+        for drop in drops {
+            drop(&mut app.world_mut().resource_mut::<VoxelGiInput>());
+            app.update();
+            let scene = built(&mut app);
+            assert_eq!(scene.regions[&edited].uniform_material(), Some(AIR));
+            app.world_mut()
+                .resource_mut::<VoxelGiInput>()
+                .edit_voxel(IVec3::new(33, 1, 1), GiVoxel::solid(2));
+            app.update();
+            let scene = built(&mut app);
+            assert_ne!(scene.regions[&edited].uniform_material(), Some(AIR));
+        }
         // Withdrawn: unknown again, so its regions leave the scene.
         app.world_mut()
             .resource_mut::<VoxelGiInput>()
