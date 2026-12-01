@@ -1454,7 +1454,9 @@ fn encode_seed(
     words[13] = words[25];
     words[14] = words[26];
     words[15] = words[27];
-    // Record 8: the corner sunlight word the view tier last saw (none yet).
+    // Record 7 .y/.z: the temporal clock (worker-clock ms of the last
+    // measurement) and its valid flag. Record 8, the corner sunlight word the
+    // view tier last saw, stays zero: none yet.
     if let Some(time) = face.updated_at {
         words[29] = if time >= origin {
             time.duration_since(origin).as_millis() as u32

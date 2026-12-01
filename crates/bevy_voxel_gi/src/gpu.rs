@@ -1110,8 +1110,7 @@ impl GpuTracer {
             let values: [f32; 24] = std::array::from_fn(|i| {
                 f32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap())
             });
-            let mean = decode_spectrum(&values[0..4]);
-            let second = decode_spectrum(&values[8..12]);
+            let read = decode_face(&values);
             // Unloaded-space samples are excluded from both mean and count.
             let known = values[5] as u32;
             let count = face.samples.saturating_add(known).min(HISTORY_LIMIT);
@@ -1121,21 +1120,20 @@ impl GpuTracer {
                 (known as f32 / count as f32).min(1.0)
             };
             if self.resident.is_some() {
-                let count = values[5].to_bits() & 0x3fff_ffff;
-                face.radiance = mean;
-                face.second_moment = second;
-                face.samples = count;
-                face.gpu_settled = Some(values[5].to_bits() & 0x8000_0000 != 0);
-                face.sequence = values[6].to_bits();
-                face.presentation = Vec4::new(values[7], values[13], values[14], values[15]);
+                face.radiance = read.radiance;
+                face.second_moment = read.second_moment;
+                face.samples = read.samples;
+                face.gpu_settled = Some(read.settled);
+                face.sequence = read.sequence;
+                face.presentation = read.presentation;
             } else {
-                face.radiance += (mean - face.radiance) * alpha;
-                face.second_moment += (second - face.second_moment) * alpha;
+                face.radiance += (read.radiance - face.radiance) * alpha;
+                face.second_moment += (read.second_moment - face.second_moment) * alpha;
                 face.samples = count;
                 face.sequence = face.sequence.wrapping_add(samples);
             }
-            face.direct = decode_spectrum(&values[16..20]);
-            face.custom_direct = Vec3::new(values[21], values[22], values[23]);
+            face.direct = read.direct;
+            face.custom_direct = read.custom_direct;
             face.updated_at = Some(submitted);
         }
         let mirror_offset = face_bytes;
@@ -1155,22 +1153,23 @@ impl GpuTracer {
                     continue;
                 };
                 let values: [f32; 24] = std::array::from_fn(|i| f32::from_bits(word(4 + i)));
+                let read = decode_face(&values);
                 let mirrored = super::work::FaceWork {
-                    gpu_settled: Some(values[5].to_bits() & 0x8000_0000 != 0),
+                    gpu_settled: Some(read.settled),
                     voxel,
                     face,
-                    radiance: decode_spectrum(&values[0..4]),
-                    second_moment: decode_spectrum(&values[8..12]),
-                    direct: decode_spectrum(&values[16..20]),
-                    custom_direct: Vec3::new(values[21], values[22], values[23]),
-                    samples: values[5].to_bits() & 0x3fff_ffff,
+                    radiance: read.radiance,
+                    second_moment: read.second_moment,
+                    direct: read.direct,
+                    custom_direct: read.custom_direct,
+                    samples: read.samples,
                     history_cap: u32::MAX,
                     rollback: false,
                     material: 0,
                     revision_cap: u32::MAX,
-                    sequence: values[6].to_bits(),
+                    sequence: read.sequence,
                     updated_at: Some(submitted),
-                    presentation: Vec4::new(values[7], values[13], values[14], values[15]),
+                    presentation: read.presentation,
                     resident: UVec2::new(slot, incarnation),
                 };
                 work.picked.push((mirrored, tag));
@@ -1330,6 +1329,34 @@ fn dispatch_footprints(tracer: &mut GpuTracer, encoder: &mut wgpu::CommandEncode
 
 fn decode_spectrum(value: &[f32]) -> Vec3 {
     Vec3::new(value[0], value[1], value[2]).finite_or_zero()
+}
+
+/// A resident face's statistics as read back: the six result records of its
+/// world-cache record, with bit 31 of the count word the GPU's settled
+/// verdict. A CPU-traced face's result and a statistics-mirror record share
+/// this layout.
+struct ReadbackFace {
+    radiance: Vec3,
+    second_moment: Vec3,
+    direct: Vec3,
+    custom_direct: Vec3,
+    samples: u32,
+    settled: bool,
+    sequence: u32,
+    presentation: Vec4,
+}
+
+fn decode_face(values: &[f32; 24]) -> ReadbackFace {
+    ReadbackFace {
+        radiance: decode_spectrum(&values[0..4]),
+        second_moment: decode_spectrum(&values[8..12]),
+        direct: decode_spectrum(&values[16..20]),
+        custom_direct: Vec3::new(values[21], values[22], values[23]),
+        samples: values[5].to_bits() & 0x3fff_ffff,
+        settled: values[5].to_bits() & 0x8000_0000 != 0,
+        sequence: values[6].to_bits(),
+        presentation: Vec4::new(values[7], values[13], values[14], values[15]),
+    }
 }
 /// `value` in the std430 layout GI's WGSL declares, as `ShaderBuffer::from`
 /// encoded it before Bevy 0.20 (which now copies plain bytes instead).
