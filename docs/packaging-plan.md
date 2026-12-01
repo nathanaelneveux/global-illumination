@@ -12,13 +12,10 @@ same day; decisions are recorded inline.
   machine: windowed uncapped frame pacing (`VOXEL_GI_VALIDATE_NO_VSYNC=1`), GPU
   receipts (trace, presentation, discovery, pool) and GI main-thread time, plus
   the visual gates below. A refactor that costs frame time is not done.
-- **Drop-in for asteroids-redux.** Adding the two crates to
-  `~/Developer/asteroids-redux` must just work. That project uses the user's BVW
-  fork (`perf/optimization-series-preview`), its own
-  `ExtendedMaterial<StandardMaterial, AsteroidVoxelExtension>` (fade
-  parameters), BVW chunk LOD (`lod_samples`), a sun with no sky, and a
-  WebGPU/Safari build (`web_lab`). planet_voxel_warp_redux is a later StarWrought
-  goal, out of scope for now.
+- **Drop-in for asteroids-redux.** Adding the two crates to that private BVW
+  game must just work. It uses a BVW fork, its own `ExtendedMaterial` over
+  `StandardMaterial` (fade parameters), BVW chunk LOD (`lod_samples`), a sun
+  with no sky, and a WebGPU/Safari build.
 - **Per-face or per-pixel lighting.** Today lighting is resolved per voxel face
   (corner-interpolated). Other users may want per-pixel lighting; the crate must
   offer it as an option (see "Lighting resolution").

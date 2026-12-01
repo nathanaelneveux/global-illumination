@@ -116,22 +116,22 @@ Experiments after 0.1, each judged against the same scenes on the M4:
 - **A far-tier crossover that follows resolution (planned for 0.2;
   deferred 2026-11-16).** `far_tier.voxel_pixels` is a pixel size, so at a
   fixed 8 px the world-space band of face receivers widens with viewport
-  height. voxel_engine's screen (2026-11-04, `docs/history/lighting-ownership-2026-11-04.md`
-  there) capped it at 128 world units, `voxel_pixels = max(focal_pixels /
-  128, 8)`: terrain at 4K went from 26.6 to 20.0 ms p99 in both orders
-  (active receivers ~26,100 to 6,700), 1440p 14.9 to 12.7, 720p unchanged,
-  asteroids no win. Not adopted: distant terraces and asteroid shadows look
-  different, and the far tier flickers more in motion. Qualify it in the
-  lab at 4K and 1440p with motion and the far-tier flicker as the gate,
-  after the far tier's motion stability improves (see jittered visibility
-  below).
+  height. A screen on a private host (2026-11-04) capped it at 128 world
+  units, `voxel_pixels = max(focal_pixels / 128, 8)`: terrain at 4K went
+  from 26.6 to 20.0 ms p99 in both orders (active receivers ~26,100 to
+  6,700), 1440p 14.9 to 12.7, 720p unchanged, asteroids no win. Not
+  adopted: distant terraces and asteroid shadows look different, and the
+  far tier flickers more in motion. Qualify it in the lab at 4K and 1440p
+  with motion and the far-tier flicker as the gate, after the far tier's
+  motion stability improves (see jittered visibility below).
 - **Per-pixel material cost in receipts (planned for 0.2; deferred
-  2026-11-16).** voxel_engine's asteroid integration (`docs/asteroids-integration.md`)
-  could not tell GI's compute (~0.8 ms idle) from its presentation passes
-  (~16 ms) and the GI-lit material's display path (~30 ms) without
-  ablations. `ViewReceipts` report GPU time for GI's passes but not the
-  material's per-pixel cost. Report a host-comparable figure (passes and
-  pixels shaded through `presentation`), additive, so a 0.2.x release.
+  2026-11-16).** GI's integration into a private asteroid game
+  ([report](asteroids-integration.md)) could not tell GI's compute
+  (~0.8 ms idle) from its presentation passes (~16 ms) and the GI-lit
+  material's display path (~30 ms) without ablations. `ViewReceipts`
+  report GPU time for GI's passes but not the material's per-pixel cost.
+  Report a host-comparable figure (passes and pixels shaded through
+  `presentation`), additive, so a 0.2.x release.
 - **Selective GI geometry coverage (proposed 2026-11-03; untested).**
   The BVW connector declares every loaded chunk, and GI retains that geometry
   beyond the 64-voxel world-cache radius. Visible receiver identities and
@@ -221,44 +221,44 @@ Experiments after 0.1, each judged against the same scenes on the M4:
   transmittance when importing suns, and check a sunset sweep against raster
   lighting.
 
-### What voxel_engine needs next (reviewed 2026-11-14)
+### What streaming hosts need next (reviewed 2026-11-14)
 
-The engine (`~/Developer/voxel_engine`, StarWrought's host) now streams by
-visibility, draws a ray-traced far field and is heading for co-op, ships and
-planets. Its GI adapter and notes point at these gaps. Each is general: any
-streaming or ray-traced host meets it.
+Any host that streams by visibility or draws a ray-traced far field meets
+these gaps. They came from GI's integration with a private host. Its
+measurements below can't be rerun from this repository.
 
 - **Geometry demand from GI's own rays (0.3).** The 0.2 ranking, by
   distance from the cameras and along sun shadow columns, was reasoned and
   never qualified. 0.3 replaced it with the undeclared pages GI's rays
   reached, weighted by the light that depended on them. Each request
   carries the rays' heading for lookahead. Demand is opt-in and a hint,
-  and the host paces it and looks ahead. The engine follows it through its
-  ambient lane. The BVW connector follows it through `with_demand()`,
-  which generates the requested pages from BVW's generator. The
-  [demand design](demand-design.md) has the design and measurements.
-  Accuracy against a fully loaded reference is still open.
+  and the host paces it and looks ahead. The private host follows it once
+  its view has loaded. The BVW connector follows it through
+  `with_demand()`, which generates the requested pages from BVW's
+  generator. The [demand design](demand-design.md) has the design and
+  measurements. Accuracy against a fully loaded reference is still open.
 - **Unknown is not empty (declared emptiness in 0.3).** Undeclared pages
   are unknown. A ray that crosses unknown space toward declared geometry
   is dropped, and a ray with nothing declared beyond it counts as sky.
   `VoxelGiInput::pages_empty` declares space the host knows is empty, and
   rays cross it as air. What unknown space should contribute at the edge
   of a loaded world is still open.
-- **The far tier under jittered visibility.** The engine's far records
-  jitter each pixel's sample, so a far pixel shows a different face each
-  time it is traced. Face lookups stay valid, but on its 4 km terrain at
-  1440p 41% of far-band pixels lacked indirect light against 16% without
-  jitter (2026-11-09, dark speckle near the horizon). Any host with
+- **The far tier under jittered visibility.** When a host's far records
+  jitter each pixel's sample, a far pixel shows a different face each time
+  it is traced. Face lookups stay valid, but on the private host's 4 km
+  terrain at 1440p 41% of far-band pixels lacked indirect light against 16%
+  without jitter (2026-11-09, dark speckle near the horizon). Any host with
   temporal anti-aliasing jitters the same way. Reproduce with a jittered
   projection in the lab, then make the far tier's history follow the
   surface rather than the face.
 - **Partial shapes and transmission.** GI transports opaque full cubes; the
-  engine keeps cutouts, glass, water and partial models on direct lighting.
-  StarWrought's first building material is quarter-block plating, so this
-  becomes visible early. Candidates: sub-voxel occupancy masks per material,
-  and a transmission flag for glass and water (with the deferred colored
-  transmission).
+  private host keeps cutouts, glass, water and partial models on direct
+  lighting. A game whose first building material is quarter-block
+  plating, for example, shows this early. Candidates: sub-voxel occupancy
+  masks per material, and a transmission flag for glass and water (with
+  the deferred colored transmission).
 - **Rigid local spaces.** Ships built from blocks are voxel grids that move.
   GI's scene is one world-aligned grid; a ship needs a transform per grid
   (separate scenes traced in their own frames, or re-voxelization), and its
-  light history must move with it. Not needed until the engine's rung 4.
+  light history must move with it. Not needed until a host has moving
+  grids.

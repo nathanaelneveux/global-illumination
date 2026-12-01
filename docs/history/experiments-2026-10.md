@@ -937,7 +937,7 @@ edit-response measurements in every comparison.
 More selective distant-edit invalidation, GPU-resident scheduling/display resolve,
 and allocator compaction need architectural experiments, not unmeasured cleanup.
 Do not reduce coverage, disable bands, extend update intervals, or add debounce to
-make a timing graph look better. Before extraction into Starwrought, make the
+make a timing graph look better. Before extraction into a host, make the
 world adapter and texture/shader setup injectable, define coordinate/transform
 contracts, and separate simulation readback demand from rendering demand. The
 current BVW vertex layout, single axis-aligned world, and prototype texture path

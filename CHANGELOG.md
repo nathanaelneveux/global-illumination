@@ -25,10 +25,11 @@ unchanged. See "Migrating from 0.2" below.
   far ahead. We recommend following it once the cameras' view has loaded.
 - GI's material looks up each fragment's voxel once for indirect light,
   sunlight and emission, and ray traversal has one loop shape for every
-  level. On voxel_engine's terrain at 1440p on an Apple M4, the main
-  opaque pass fell from 7.2-7.3 ms to 6.1 ms. That figure chains Metal
-  System Trace measurements taken after each change, not one comparison
-  of 0.2 against 0.3.
+  level. On a private host's terrain at 1440p on an Apple M4, the main
+  opaque pass fell from 7.2-7.3 ms to 6.1 ms. That figure can't be
+  reproduced from this repository. It chains Metal System Trace
+  measurements taken after each change, not one comparison of 0.2 against
+  0.3.
 - `bevy_voxel_world` 0.19.3.
 - GI's shaders bind one more storage buffer per stage for demand's tally,
   with demand on or off. World-cache transport now needs 11 storage
@@ -74,7 +75,8 @@ unchanged. See "Migrating from 0.2" below.
 - Demand tallies every GI camera's rays in one table. With cameras a
   multiple of 32,768 voxels apart in y or z, or 65,536 in x, a request can
   name a page near the wrong camera.
-- Demand is measured on voxel_engine's fixtures and the lab's `house`, not
+- Demand is measured on the lab's `house` and on a private host's
+  fixtures, which can't be rerun from this repository. Neither is measured
   against a fully loaded reference. On the lab's `house`, `with_demand()`
   removes about 70% of the relight that out-of-view unloading causes when
   the camera returns to a view. The settled image is 0.6-1.0% brighter
