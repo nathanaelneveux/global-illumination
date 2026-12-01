@@ -59,7 +59,7 @@ store, or a persistent world-space cache. Its world is complete and editable
 
 None of this is LOD. Full resolution everywhere is what NAADF shows is
 affordable, and our 31 MB of packed geometry for 48k pages agrees. The
-exception is a BVW LOD host (asteroids-redux): it never generated
+exception is a BVW LOD host (a private asteroid game): it never generated
 full-resolution far voxels, so GI must either run the host generator at full
 resolution or accept coarse far pages.
 

@@ -81,7 +81,7 @@ const WATERLINE_Y: i32 = 2;
 pub const SPAWNING_DISTANCE: u32 = 10;
 
 /// Far-streaming lab test: `VOXEL_GI_LAB_FAR=<chunks>` streams that far with
-/// distance LOD, the shape of a large open world (asteroids-redux streams 70).
+/// distance LOD, the shape of a large open world (a private asteroid game streams 70).
 /// Off by default: the normal lab streams `SPAWNING_DISTANCE` at full detail.
 pub fn far_streaming() -> Option<u32> {
     std::env::var("VOXEL_GI_LAB_FAR")

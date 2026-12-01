@@ -12,7 +12,7 @@ same day; decisions are recorded inline.
   machine: windowed uncapped frame pacing (`VOXEL_GI_VALIDATE_NO_VSYNC=1`), GPU
   receipts (trace, presentation, discovery, pool) and GI main-thread time, plus
   the visual gates below. A refactor that costs frame time is not done.
-- **Drop-in for asteroids-redux.** Adding the two crates to that private BVW
+- **Drop-in for a private asteroid game.** Adding the two crates to that BVW
   game must just work. It uses a BVW fork, its own `ExtendedMaterial` over
   `StandardMaterial` (fade parameters), BVW chunk LOD (`lod_samples`), a sun
   with no sky, and a WebGPU/Safari build.
@@ -57,7 +57,7 @@ texture-array sampling (`mat_array_texture`, `tex_idx`). A library cannot ship t
 The core crate exports GI lighting as plain shader functions (`indirect`, `sun`,
 `emission`) plus their bind-group layout, and ships a default
 `ExtendedMaterial<StandardMaterial, …>` for users with plain colors. The lab's
-texture-array material and asteroids-redux's fade material call the same functions.
+texture-array material and the asteroid game's fade material call the same functions.
 
 **Bevy 0.20 constraint.** 0.20 replaces naga_oil with WESL: `#import` becomes
 `import …;`, `#ifdef` becomes `@if(…)`, `#{MATERIAL_BIND_GROUP}` becomes
@@ -76,7 +76,7 @@ sun and shadow map). So:
 - The compute shaders (`voxel_trace`, `voxel_path`, `voxel_view_*`,
   `voxel_traversal`) are composed from plain WGSL by our own Rust, so the WESL
   switch does not affect them. Keep them directive-free.
-- Package on 0.19 (BVW, avian and asteroids-redux are on 0.19), with the
+- Package on 0.19 (BVW, avian and the asteroid game are on 0.19), with the
   material module written so the 0.20 port is the mechanical import/def rewrite.
 
 Sources: [Bevy 0.20 release notes](https://bevy.org/news/bevy-0-20/),
@@ -100,7 +100,7 @@ GI does no simulation, and simulation has no place in a general package.
 A workspace in this repository, as in "Target shape". Crate names can still change
 before publishing.
 
-## Asteroids-redux drop-in
+## Asteroid game drop-in
 
 What the connector and core must handle for it, beyond the lab:
 
@@ -275,7 +275,7 @@ research, 1.2k diagnostics) and 3.3k of WGSL.
 4. **Public API.** Narrow `pub` items, the material split (decision 1, after
    the 0.20 spike), plugin configuration and tuning presets, docs and a minimal
    example (a few voxels, a sun, one camera).
-5. **Asteroids-redux integration.** Drop both crates in; resolve LOD, space
+5. **Asteroid game integration.** Drop both crates in; resolve LOD, space
    lighting and the WebGPU decision; it must work without changes to GI.
 6. **Per-pixel lighting option** (design and cost study first).
 7. **Publish readiness.** Licence, README, Bevy/BVW version pins, CI for native
@@ -285,4 +285,4 @@ research, 1.2k diagnostics) and 3.3k of WGSL.
 
 1. Per-pixel lighting: is the interpretation above (sub-face sun and indirect,
    selectable per project) what other users would want?
-2. Asteroids-redux on the web: is the WebGPU build a target for GI, or native only?
+2. The asteroid game on the web: is the WebGPU build a target for GI, or native only?
