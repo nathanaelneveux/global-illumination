@@ -6,13 +6,13 @@
 struct ViewControl {
     world_from_clip: mat4x4<f32>,
     clip_from_world: mat4x4<f32>,
-    camera: vec4<f32>, // xyz camera, w inner overlap distance
+    camera: vec4<f32>, // xyz camera, w unused
     viewport: vec4<u32>, // xy origin, zw full-resolution dimensions
     grid: vec4<u32>, // xy reduced dimensions, z count, w hash mask
-    history: vec4<u32>, // previous grid count, previous hash mask, frame, view-first
+    history: vec4<u32>, // previous grid count, previous hash mask, frame, unused
     display: vec4<f32>, // evidence goal, strength, temporal blend, measured retention
     cache: vec4<u32>, // writable epoch, worker-clock milliseconds, enabled, reserved
-    discovery: vec4<u32>, // stationary, compatible previous viewport/overlap/MSAA; reserved
+    discovery: vec4<u32>, // stationary, compatible previous viewport/MSAA; reserved
     pixel_axis: vec4<f32>, // far tier (voxel_view_pixels.wgsl): view forward, pixels per unit at depth 1
     pixel_grid: vec4<u32>, // cells x, y, pixels per cell side, enabled (bit 0) and measure (bits 1-2)
     pixel_tune: vec4<f32>, // voxel-size threshold px, max history, trace rate, previous valid
@@ -229,7 +229,6 @@ fn reproject_paths(@builtin(global_invocation_id) id: vec3<u32>) {
 const MAX_SUN_FLIPS: u32 = 2048u;
 const SUN_FLIP_BIAS: i32 = 1073741824;
 fn report_sun_flips(receiver: ViewReceiver, normal: vec3<f32>, material: u32, before: u32, after: u32) {
-    let w = vec3(0.2126, 0.7152, 0.0722);
     var flux = 0.0;
     var bit = 0u;
     for (var i = 0u; i < u32(params.maximum.w) && bit < 4u; i += 1u) {
@@ -241,13 +240,13 @@ fn report_sun_flips(receiver: ViewReceiver, normal: vec3<f32>, material: u32, be
             let a = (before >> (corner * 8u)) & 255u;
             let b = (after >> (corner * 8u)) & 255u;
             if (a & b & 128u) != 0u && ((a ^ b) & (1u << bit)) != 0u {
-                flux += 0.25 * dot(color, w) * cosine;
+                flux += 0.25 * dot(color, LUMINANCE) * cosine;
             }
         }
         bit += 1u;
     }
     if flux <= 0.0 { return; }
-    flux *= dot(materials[material & 255u].diffuse.rgb, w);
+    flux *= dot(materials[material & 255u].diffuse.rgb, LUMINANCE);
     let base = QUEUE_PREFIX + 2u * view.grid.z;
     let slot = atomicAdd(&queue[base], 1u);
     if slot >= MAX_SUN_FLIPS {
@@ -277,9 +276,9 @@ fn trace_visible_paths(@builtin(global_invocation_id) id: vec3<u32>) {
     // One invocation exclusively owns this receiver, including sequential
     // visits. Extra allowance can advance several three-hit waves without
     // concurrent writes to a face or a permanent one-path-per-frame ceiling.
-    // Hybrid keeps its existing one-visit policy. Neither policy truncates a
-    // path or publishes its partial energy as a complete measurement.
-    let visits = min(select(1u, 32u, view.history.w != 0u), (wave.range.y - id.x + count - 1u) / count);
+    // A visit never truncates a path or publishes its partial energy as a
+    // complete measurement.
+    let visits = min(32u, (wave.range.y - id.x + count - 1u) / count);
     let reserved_sequence = view.cache.z != 0u && view.cache.x == cache_guard[0] && estimates[index].identity.w != 0u;
     // Cache admission reserved this dispatch's sequence range before tracing.
     // An older unfinished path keeps its own sequence while background work
@@ -306,7 +305,7 @@ fn trace_visible_paths(@builtin(global_invocation_id) id: vec3<u32>) {
             if estimate.moment.w > 0.0 {
                 let change = estimate.moment.w;
                 let variance = max(estimate.moment.rgb - estimate.mean.rgb * estimate.mean.rgb, vec3(0.0));
-                let keep = view.display.w * dot(variance, vec3(0.2126, 0.7152, 0.0722)) / (change * change);
+                let keep = view.display.w * dot(variance, LUMINANCE) / (change * change);
                 estimate.mean.w = min(estimate.mean.w, floor(keep));
                 estimate.moment.w = 0.0;
             }
@@ -378,7 +377,6 @@ fn retain_view_history(@builtin(global_invocation_id) id: vec3<u32>) {
 // light it has not hit yet), which matters for a few samples and vanishes
 // by a few hundred; a dark neighbourhood stays confidently dark.
 const VARIANCE_PRIOR_SAMPLES: f32 = 64.0;
-const LUMINANCE = vec3(0.2126, 0.7152, 0.0722);
 
 fn mean_variance(estimate: ViewEstimate, reference: f32) -> f32 {
     let n = max(estimate.mean.w, 1.0);
@@ -478,7 +476,7 @@ fn publish_view(@builtin(global_invocation_id) id: vec3<u32>) {
     if id.x >= view.grid.z { return; }
     if id.x == 0u {
         far_output.viewport = view.viewport;
-        far_output.shape = vec4(view.grid.xy, 1u | (view.history.w << 1u), view.grid.w);
+        far_output.shape = vec4(view.grid.xy, 1u, view.grid.w);
     }
     let tiles = tile_shape();
     if id.x < tiles.x * tiles.y { far_output.heads[id.x] = atomicLoad(&pool.tiles[id.x].head); }

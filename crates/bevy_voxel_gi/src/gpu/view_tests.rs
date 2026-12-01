@@ -3,8 +3,12 @@
 use super::*;
 use crate::{research, sampling, world::FACE_OFFSETS};
 
-const PATH_BYTES: usize = 128;
+use view::{PATH_BYTES, TAIL_BYTES};
+
 const PATH_WORDS: usize = PATH_BYTES / 4;
+const DETAIL_BYTES: usize = 64;
+const DETAIL_WORDS: usize = DETAIL_BYTES / 4;
+const TAIL_WORDS: usize = TAIL_BYTES / 4;
 mod wave;
 
 #[derive(Clone, Copy, Default, ShaderType)]
@@ -16,7 +20,7 @@ struct ViewReceiver {
 }
 
 fn shader() -> String {
-    include_paths(include_str!("../../shaders/voxel_view_trace.wgsl"))
+    compose(include_str!("../../shaders/voxel_view_trace.wgsl"))
 }
 
 #[test]
@@ -34,8 +38,9 @@ fn view_path_shader_and_receiver_layout_validate() {
     for (name, bytes) in [
         ("ViewReceiver", 32),
         ("ViewPath", PATH_BYTES),
-        ("ViewContinuation", 128),
-        ("ViewWave", 32),
+        ("ViewPathDetail", DETAIL_BYTES),
+        ("ViewContinuation", TAIL_BYTES),
+        ("ViewWave", 16),
     ] {
         let layout = module
             .types
@@ -53,7 +58,8 @@ fn view_path_shader_and_receiver_layout_validate() {
 /// Runs the actual far consumer with the near tracer's uploaded model and
 /// frozen raw-cache bindings. Test readback only; the eventual view owner keeps
 /// these records GPU-resident and supplies receivers from its first-hit pass.
-fn view_paths(gpu: &GpuTracer, receivers: &[ViewReceiver], samples: u32) -> Vec<u32> {
+/// Returns the `ViewPath` and `ViewPathDetail` words.
+fn view_paths(gpu: &GpuTracer, receivers: &[ViewReceiver], samples: u32) -> (Vec<u32>, Vec<u32>) {
     view_paths_with_depth(gpu, receivers, samples, gpu.pipeline_key.0)
 }
 
@@ -62,7 +68,7 @@ fn view_paths_with_depth(
     receivers: &[ViewReceiver],
     samples: u32,
     depth: u32,
-) -> Vec<u32> {
+) -> (Vec<u32>, Vec<u32>) {
     let context = &gpu.context;
     let device = &context.device;
     let queue = &context.queue;
@@ -97,16 +103,20 @@ fn view_paths_with_depth(
         .upload(device, queue, &crate::gpu::std430(&receivers.to_vec()))
         .unwrap();
     let count = receivers.len() * samples as usize;
-    let size = count * PATH_BYTES;
-    let mut output = UploadBuffer::new(
-        device,
-        "View path records",
-        BufferUsages::STORAGE | BufferUsages::COPY_SRC | BufferUsages::COPY_DST,
-    );
-    // A dirty output and trailing guard check inactive lanes and partial workgroups.
-    output
-        .upload(device, queue, &vec![0xa5; size + PATH_BYTES])
-        .unwrap();
+    // Dirty outputs and trailing guards check inactive lanes and partial workgroups.
+    let output = |label, bytes| {
+        let mut buffer = UploadBuffer::new(
+            device,
+            label,
+            BufferUsages::STORAGE | BufferUsages::COPY_SRC | BufferUsages::COPY_DST,
+        );
+        buffer
+            .upload(device, queue, &vec![0xa5; (count + 1) * bytes])
+            .unwrap();
+        buffer
+    };
+    let paths = output("View path records", PATH_BYTES);
+    let details = output("View path details", DETAIL_BYTES);
     let (state, index) = gpu
         .resident
         .as_ref()
@@ -120,11 +130,12 @@ fn view_paths_with_depth(
         &gpu.materials,
         &gpu.lights,
         &inputs,
-        &output,
+        &paths,
         &gpu.emitters,
         state,
         index,
         &gpu.demand_tally,
+        &details,
     ];
     let entries: Vec<_> = bindings
         .iter()
@@ -147,18 +158,24 @@ fn view_paths_with_depth(
         pass.dispatch_workgroups((count as u32).div_ceil(64), 1, 1);
     }
     queue.submit([encoder.finish()]);
-    let words =
-        super::maintenance_tests::read_words(context, &output.buffer, (size + PATH_BYTES) as u64);
-    assert!(
-        words[count * PATH_WORDS..]
-            .iter()
-            .all(|&word| word == 0xa5a5a5a5),
-        "partial workgroup overwrote guard"
-    );
+    let read = |buffer: &UploadBuffer, stride: usize| {
+        let mut words = super::maintenance_tests::read_words(
+            context,
+            &buffer.buffer,
+            ((count + 1) * stride * 4) as u64,
+        );
+        let guard = words.split_off(count * stride);
+        assert!(
+            guard.iter().all(|&word| word == 0xa5a5a5a5),
+            "partial workgroup overwrote guard"
+        );
+        words
+    };
+    let records = (read(&paths, PATH_WORDS), read(&details, DETAIL_WORDS));
     if let Some(error) = bevy::tasks::block_on(scope.pop()) {
         panic!("view transport validation: {error}");
     }
-    words[..count * PATH_WORDS].to_vec()
+    records
 }
 
 fn vector(words: &[u32]) -> Vec3 {
@@ -185,50 +202,53 @@ fn receivers(work: &TraceWork, first: u32) -> Vec<ViewReceiver> {
 
 fn compare(gpu: &GpuTracer, work: &TraceWork, first: u32, samples: u32) -> (usize, usize) {
     let receivers = receivers(work, first);
-    let words = view_paths(gpu, &receivers, samples);
+    let (paths, details) = view_paths(gpu, &receivers, samples);
     let mut hits = 0;
     let mut unknown = 0;
-    for ((receiver, near), records) in receivers
+    for (((receiver, near), paths), details) in receivers
         .iter()
         .zip(&work.faces)
-        .zip(words.chunks_exact(samples as usize * PATH_WORDS))
+        .zip(paths.chunks_exact(samples as usize * PATH_WORDS))
+        .zip(details.chunks_exact(samples as usize * DETAIL_WORDS))
     {
         let mut sum = Vec3::ZERO;
         let mut count = 0;
-        for (sample, record) in records.chunks_exact(PATH_WORDS).enumerate() {
-            assert_eq!(vector(record), receiver.surface);
-            assert_eq!(record[3], first + sample as u32);
-            assert_eq!(&record[4..7], &receiver.voxel.to_array().map(|v| v as u32));
-            assert_eq!(record[7], receiver.face);
+        for (sample, (path, detail)) in paths
+            .chunks_exact(PATH_WORDS)
+            .zip(details.chunks_exact(DETAIL_WORDS))
+            .enumerate()
+        {
+            assert_eq!(vector(path), receiver.surface);
+            assert_eq!(path[3], first + sample as u32);
+            assert_eq!(&path[4..7], &receiver.voxel.to_array().map(|v| v as u32));
+            assert_eq!(path[7], receiver.face);
             assert_eq!(
-                record[31],
+                detail[3],
                 sampling::stream_id(receiver.voxel, receiver.face)
             );
-            let direction = vector(&record[8..]);
-            let pdf = f32::from_bits(record[11]);
+            let direction = vector(detail);
             let normal = FACE_OFFSETS[receiver.face as usize].as_vec3();
             assert!((direction.length() - 1.0).abs() < 1e-5);
-            assert!((pdf - normal.dot(direction).max(0.0) / std::f32::consts::PI).abs() < 1e-6);
-            assert!(pdf > 0.0);
-            assert!(record[15] <= 3);
-            if record[15] == 1 {
+            assert!(normal.dot(direction) > 0.0);
+            assert!(detail[7] <= 3);
+            if detail[7] == 1 {
                 hits += 1;
                 assert!(
-                    record[19] < 6 && record[27] > 0,
+                    detail[11] < 6 && detail[15] > 0,
                     "hit geometry/material retained"
                 );
-                assert!(vector(&record[12..]).is_finite());
+                assert!(vector(&detail[4..]).is_finite());
             }
-            assert!(record[23] <= 1);
-            if record[23] == 0 {
+            assert!(path[11] <= 1);
+            if path[11] == 0 {
                 unknown += 1;
                 continue;
             }
             count += 1;
-            let energy = vector(&record[20..]) + vector(&record[24..]);
+            let energy = vector(&path[8..]) + vector(&path[12..]);
             assert!(energy.is_finite() && energy.min_element() >= 0.0);
             sum += energy;
-            assert!((vector(&record[28..]) - near.direct).abs().max_element() < 2e-5);
+            assert!((vector(&detail[12..]) - near.direct).abs().max_element() < 2e-5);
         }
         assert_eq!(
             count, near.samples,
@@ -329,10 +349,13 @@ fn view_paths_preserve_dark_unknown_and_inactive_measurements() {
         for receiver in &mut inactive {
             receiver.face = u32::MAX;
         }
+        // A path record's last word is padding, which a store need not write.
+        let (paths, details) = view_paths(&gpu, &inactive, 17);
         assert!(
-            view_paths(&gpu, &inactive, 17)
-                .iter()
-                .all(|&word| word == 0),
+            paths
+                .chunks_exact(PATH_WORDS)
+                .all(|path| path[..PATH_WORDS - 1].iter().all(|&word| word == 0))
+                && details.iter().all(|&word| word == 0),
             "inactive lanes erase old data"
         );
     }
@@ -416,13 +439,13 @@ fn view_cache_misses_measure_the_missing_multibounce_tail() {
                 &emitters,
             )
             .unwrap();
-            let words = view_paths_with_depth(&gpu, &receivers(&work, first), 1024, depth);
-            for record in words.chunks_exact(PATH_WORDS) {
-                if record[23] == 0 {
+            let (paths, _) = view_paths_with_depth(&gpu, &receivers(&work, first), 1024, depth);
+            for path in paths.chunks_exact(PATH_WORDS) {
+                if path[11] == 0 {
                     unknown += 1;
                     continue;
                 }
-                let value = vector(&record[20..]) + vector(&record[24..]);
+                let value = vector(&path[8..]) + vector(&path[12..]);
                 for band in 0..3 {
                     let v = f64::from(value[band]);
                     sum[band] += v;

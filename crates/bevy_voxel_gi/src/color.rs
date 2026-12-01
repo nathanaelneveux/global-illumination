@@ -1,6 +1,9 @@
 //! Linear RGB sanitizing shared by sources, materials and GPU decoding.
 use bevy::prelude::*;
 
+/// Rec. 709 luminance weights; the shaders' `LUMINANCE` (voxel_common.wgsl).
+pub(crate) const LUMINANCE: Vec3 = Vec3::new(0.2126, 0.7152, 0.0722);
+
 /// Sanitizing helpers for linear RGB transport energy.
 pub(crate) trait FiniteColor {
     /// Non-finite or negative channels become zero.

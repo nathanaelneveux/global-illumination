@@ -6,17 +6,22 @@ Combines three parallel designs from 2026-11-26 (kept under
 - `knowledge.md`: a reach flood over known pages.
 - `open.md`: belief about undeclared pages, by Fable 5.2.
 
-It is written against GI `e3b4d1f` and voxel_engine `3e02efb`. Nothing
-here is measured yet.
+It is written against GI `e3b4d1f` and a private host. Nothing here is
+measured yet.
+
+The fixture results here (cliff, cavern, canyon, caves, `terrain-gi`) come
+from that host's harness. They can't be rerun from this repository. The
+lab's results, such as `house` in the [demand design](../demand-design.md),
+can.
 
 ## Why 0.2's demand loads without changing the picture
 
 `VoxelGiDemand` ranks pages by distance from the cameras and along each
-sun's shadow column, whatever the pages hold. On `terrain-gi` the engine's
-ambient lane loaded 4,841 chunks from it and GI's packed geometry doubled
-(3.4 to 7.4 MB), with no visible change in a still view. Terrain
-`classify` leaves only chunk rows −1..1 unproven, and those rows split
-about evenly:
+sun's shadow column, whatever the pages hold. On a private host's
+`terrain-gi` fixture, the host loaded 4,841 chunks from that ranking and
+GI's packed geometry doubled (3.4 to 7.4 MB), with no visible change in a
+still view. The host's terrain classifier leaves only chunk rows −1..1
+unproven, and those rows split about evenly:
 - buried stone, which no light reaches;
 - air, which no light hits;
 - surface, mostly seen at grazing angles.
@@ -35,7 +40,7 @@ in four different places:
 | `demand.rs` | wanted if near a camera or a sun column |
 | strict rays (`trace_domain_limited`) | unknown if `geometry_ahead`, else sky |
 | display sun, far tier | air |
-| engine `forward` (`inside && occupied`) | held air is never declared, so it looks unknown too |
+| the host's declarations | held air is never declared, so it looks unknown too |
 
 The last row has a visible cost of its own. A strict ray that crosses held
 but undeclared air, with geometry beyond it, is dropped as unknown. This
@@ -74,8 +79,8 @@ pub struct PageRequest { pub page: IVec3, pub need: f32 }
 
 A host answers a request through ordinary declaration:
 - `page_loaded` if the page holds anything;
-- `pages_empty` if it doesn't, eagerly and by the box. The engine proves
-  air for an 8³-chunk cell at a time.
+- `pages_empty` if it doesn't, eagerly and by the box. A private host
+  proves air for an 8³-chunk cell at a time.
 
 Known-empty costs GI one bit per page, with no regions and no source
 samples. That matters because GI publishes its whole scene on every
@@ -182,8 +187,8 @@ work.
   - a dig requests what lies behind the wall;
   - two cameras form a union;
   - a teleport bumps the generation.
-- **Engine:** GI on a path patch, with the adapter on an engine branch.
-  Pair `sphere` (engine `main`, GI 0.2) against `belief` on:
+- **Private host:** GI on a path patch, with the host's adapter on a
+  branch. Pair `sphere` (the host with GI 0.2) against `belief` on:
   - `terrain-gi`: chunks generated, packed geometry, accounted MB, p99,
     FLIP;
   - `terrain-gi-turn`: `recovery_s` and a turn-back.
@@ -195,16 +200,16 @@ work.
   noise. A fixture where `sphere` gains nothing over no demand doesn't
   discriminate between them and is replaced.
 
-## Results (engine, 2026-11-27)
+## Results on a private host (2026-11-27)
 
-The engine's experiment branch `experiment/gi-belief-demand` (`06a6de8`,
-notes in its `docs/gi-integration.md`) follows these requests and declares
+An experimental branch of the host follows these requests and declares
 held air empty. It was run against GI 0.2's demand on four scenes where
 geometry the camera does not see decides its light. The reference loads
 the whole view window. Each capture is scored by FLIP mean against that
-reference, and a repeat of the reference sets the noise.
+reference, and a repeat of the reference sets the noise. Loads are chunks
+the host loaded for demand.
 
-| Scene | Lane loads, 0.2 / new | FLIP mean to reference: none / 0.2 / new |
+| Scene | Loads, 0.2 / new | FLIP mean to reference: none / 0.2 / new |
 |---|---|---|
 | cliff behind the camera, sun behind it | 6,381 / 1,568 | 0.51 / 0.0006 / 0.0007 |
 | cavern lit through shafts | 3,953 / 137 | 0.31 / 0.005 / 0.006 |
@@ -217,6 +222,6 @@ reference, and a repeat of the reference sets the noise.
 - **Where it changes nothing.** The canyon and the caves look the same with
   no demand. Their light depends on what is already in view or kept loaded
   near the player.
-- **Cost.** On `terrain-gi` the lane loads 1,578 chunks instead of 4,841,
-  with captures unchanged. Engine memory roughly halves on every scene,
-  and frame times are unchanged.
+- **Cost.** On `terrain-gi` the host loads 1,578 chunks for demand instead
+  of 4,841, with captures unchanged. The host's memory roughly halves on
+  every scene, and frame times are unchanged.

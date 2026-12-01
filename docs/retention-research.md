@@ -307,3 +307,88 @@ prediction to know what to gate. That is the measured rule plus 32–128 rays pe
 face, for one small gain. DDGI's per-batch disagreement under sampling noise
 keeps trimming good history, even far from the edit. **Decision: measured noise
 with read-gating; neither offshoot is integrated.**
+
+## Open issue: loads cut faces that cannot see them
+
+December 1, 2026. Headless `house` at 2560x1440 on an Apple M4, defaults.
+The load bound predates 0.1.0:
+- it arrived with measured retention on October 18 (`866b28e`) and became
+  the default the same day (`80dac0d`), qualified on the world cache with the
+  runs above;
+- view-owned history has applied it since October 21 (`798664e`), without
+  its own streaming check.
+
+The behavior is the same at 0.3.0 and on `cleanup/ugliest-code`.
+
+The load bound above assumes the face sees the whole loaded region: sky or
+reflected sun per unit of terrain height above the face, `flux * h / (pi d^2)`.
+That flux is 13.2 per 16-voxel region here. The bound ignores walls between
+the region and the face, and the face's orientation. The measured rule then
+keeps `sigma^2 / D^2` samples. So a load the house's faces cannot see still
+cuts their history.
+
+Evidence:
+
+- **Late loads collapse a still view.** The lab's terrain host
+  (`bevy_voxel_world`) finds chunks with random rays through the screen. A
+  chunk seen only through a gap can arrive 10–25 s after the rest. 52 runs
+  were logged, at 0.3.0 and on this branch, with and without the receiver's
+  direct light. In 3 of them, late loads collapsed the first view's history
+  at once:
+  - twice in the still first view, after a two-page load: mean 12,902 to 512
+    (maximum 13,052 to 1,215), and mean 19,895 to 2,157;
+  - once while those faces were off screen, after eight pages loaded late in
+    the turn (three batches): 428 on return, instead of about 14,000.
+
+  Those runs' return images at 400 ms had FLIP self-change of 0.0050 to
+  0.0164, against about 0.0035 in other runs. A fourth high run's log was
+  lost. A later 0.3.0 run, which traces the receiver's direct light, also
+  collapsed in its still first view (mean 9,958 to 1,313) after a two-page
+  load at 15.4 s.
+- **Reproduced on demand.** Page (-2, 0, 0), whose nearest region is 32
+  voxels from the house, was held back and released 20 s into the first view.
+  The release cut mean history from 14,100 to 10,300 in both of two runs. The
+  maximum was unchanged, so it was a partial cut. With load flux zeroed, the
+  same release cut nothing.
+- **Every turn pays.** The second view's streaming costs the first view's
+  faces about 40% of their history. Ten unmodified runs averaged 22,000 to
+  25,000 samples before the turn, and 13,600 to 15,100 at the first receipt
+  after the return. The held-page pairs:
+
+  | Load flux | First receipt after the return | Return self-change at 400 ms |
+  | --- | --- | --- |
+  | As published | 13,841 and 13,663 | 0.0040 and 0.0041 |
+  | Zeroed | 23,887 and 24,318 | 0.0035 and 0.0035 |
+
+- **The bound still does real work** where faces do see the new terrain. With
+  load flux zeroed, the second view 400 ms after the turn was worse. Its FLIP
+  self-change was 0.0157 and 0.0169, against 0.0111 and 0.0106. It was also
+  1.2% darker than its own final image, against 0.5% with the bound. That
+  final image, 20 s later, was still 0.8% darker than with the bound.
+
+So switching the bound off is wrong. It needs a term from the face's side.
+These directions have not been tried yet:
+
+1. **Measured exposure.** Rays into unloaded space are excluded, not black. A
+   load can only change a face through two routes:
+   - paths the face excluded, when the load is inside the occupied bounds;
+   - sky the face's paths reached, when the load is outside them.
+
+   A per-face rate of unknown paths, or of sky escapes, bounds the change from
+   the face's own statistics. Each face advances its sequence for every
+   attempt but its count only for known paths. Whether that gap gives a usable
+   unknown rate still needs checking.
+2. **A tighter analytic bound.** Add the face's cosine and the sky/terrain
+   contrast. It's cheap, but it still cannot see walls.
+3. **Less pessimistic accumulation off screen.** Pending changes on a face add
+   linearly until the face is traced again.
+
+Qualify any of these against the current rule on:
+
+- `house`: settling and the return;
+- `cave`;
+- the hallway;
+- `response`.
+
+The rate of late chunks does not depend on view-path cost. The cut depends on
+event geometry and per-sample variance, not on how many paths are traced.

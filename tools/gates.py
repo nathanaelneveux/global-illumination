@@ -48,7 +48,8 @@ def gpu(log):
 def cost(d):
     r = json.load(open(d / "report.json"))
     m = r["measurements"]
-    phase = [p for p in m["phases"] if p["frame_ms"].get("count")][-1]
+    last = next(f["phase"] for f in reversed(m["frame_timeline"]) if not f["capture_excluded"])
+    phase = next(p for p in m["phases"] if p["phase"] == last)
     gi = sorted(sum(f["previous_gi_body_ms"]) for f in m["frame_timeline"][len(m["frame_timeline"]) // 4:])
     peak = r["memory"].get("peak_mb", float("nan"))
     return {"frame_p50": phase["frame_ms"]["p50"], "frame_p95": phase["frame_ms"]["p95"],

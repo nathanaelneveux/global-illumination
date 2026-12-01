@@ -5,7 +5,6 @@ use super::*;
 #[derive(Clone, Copy, Default, ShaderType)]
 struct WaveControl {
     range: UVec4,
-    ticket: UVec4,
 }
 
 struct WaveHarness {
@@ -54,7 +53,7 @@ impl WaveHarness {
         let mut paths = UploadBuffer::new(device, "Wave records", usage);
         paths.ensure(device, count * PATH_BYTES).unwrap();
         let mut states = UploadBuffer::new(device, "Wave continuation state", usage);
-        states.ensure(device, count * 128).unwrap();
+        states.ensure(device, count * TAIL_BYTES).unwrap();
         let control = UploadBuffer::new(
             device,
             "Wave control",
@@ -123,14 +122,13 @@ impl WaveHarness {
         }
     }
 
-    fn advance(&mut self, steps: u32, finite_depth: u32, ticket: UVec4) {
+    fn advance(&mut self, steps: u32, finite_depth: u32) {
         self.control
             .upload(
                 &self.context.device,
                 &self.context.queue,
                 &crate::gpu::std430(&vec![WaveControl {
                     range: UVec4::new(0, self.count as u32, steps, finite_depth),
-                    ticket,
                 }]),
             )
             .unwrap();
@@ -155,7 +153,7 @@ impl WaveHarness {
         let states = super::super::maintenance_tests::read_words(
             &self.context,
             &self.states.buffer,
-            (self.count * 128) as u64,
+            (self.count * TAIL_BYTES) as u64,
         );
         (records, states)
     }
@@ -201,18 +199,18 @@ fn completed(records: &[u32], states: &[u32]) -> bool {
     let mut done = true;
     for (record, state) in records
         .chunks_exact(PATH_WORDS)
-        .zip(states.chunks_exact(32))
+        .zip(states.chunks_exact(TAIL_WORDS))
     {
-        let status = state[19];
+        let status = state[15];
         assert!((1..=4).contains(&status));
         assert_eq!(
-            record[23] == 1,
+            record[11] == 1,
             status == 2,
             "only complete known paths carry evidence"
         );
         if status == 1 {
             assert_eq!(
-                &record[24..27],
+                &record[12..15],
                 &[0; 3],
                 "paused energy must not leak into display"
             );
@@ -226,12 +224,13 @@ fn compare_records(reference: &[u32], actual: &[u32]) {
     assert_eq!(reference.len(), actual.len());
     // All integer identity/status fields must be exact. Allow only roundoff in
     // floats across the storage boundary (Metal may fuse arithmetic differently).
+    // The last word is padding.
     for (a, b) in reference
         .chunks_exact(PATH_WORDS)
         .zip(actual.chunks_exact(PATH_WORDS))
     {
-        for i in 0..PATH_WORDS {
-            if [3, 4, 5, 6, 7, 15, 16, 17, 18, 19, 23, 27, 31].contains(&i) {
+        for i in 0..PATH_WORDS - 1 {
+            if [3, 4, 5, 6, 7, 11].contains(&i) {
                 assert_eq!(a[i], b[i], "word {i}");
             } else {
                 let (a, b) = (f32::from_bits(a[i]), f32::from_bits(b[i]));
@@ -245,19 +244,18 @@ fn compare_records(reference: &[u32], actual: &[u32]) {
 }
 
 #[test]
-#[ignore = "native path pause/resume and model-epoch regression"]
+#[ignore = "native path pause/resume and stale-receiver regression"]
 fn view_wave_boundaries_preserve_paths_and_reject_stale_state() {
     let fixture = research::furnace();
     let mut gpu =
         GpuTracer::with_kernel(super::super::tests::native_tracer().context, false).unwrap();
     let work = prepare(&mut gpu, &fixture, 257, 65);
     let receivers = receivers(&work, 257);
-    let reference = view_paths_with_depth(&gpu, &receivers, 65, 16);
-    let ticket = UVec4::new(1, 2, 3, 4);
+    let (reference, _) = view_paths_with_depth(&gpu, &receivers, 65, 16);
     for steps in [1u32, 3, 8] {
         let mut wave = WaveHarness::new(&gpu, &receivers, 65);
         for batch in 0..16u32.div_ceil(steps) {
-            wave.advance(steps, 16, ticket);
+            wave.advance(steps, 16);
             let (records, states) = wave.read();
             let done = completed(&records, &states);
             if steps == 1 && batch == 0 {
@@ -267,7 +265,7 @@ fn view_wave_boundaries_preserve_paths_and_reject_stale_state() {
         let (records, states) = wave.read();
         assert!(completed(&records, &states));
         compare_records(&reference, &records);
-        wave.advance(steps, 16, ticket);
+        wave.advance(steps, 16);
         assert_eq!(
             wave.read(),
             (records, states),
@@ -275,30 +273,23 @@ fn view_wave_boundaries_preserve_paths_and_reject_stale_state() {
         );
     }
     let mut wave = WaveHarness::new(&gpu, &receivers, 65);
-    wave.advance(1, 0, ticket);
+    wave.advance(1, 0);
     let initial = wave.read();
-    wave.advance(0, 0, ticket);
+    wave.advance(0, 0);
     assert_eq!(
         wave.read(),
         initial,
         "zero allowance is a pause, not an observation"
     );
-    for component in 0..4 {
-        let mut changed = ticket;
-        changed[component] += 1;
-        wave.advance(1, 0, changed);
-        let (records, _) = wave.read();
-        compare_records(&initial.0, &records);
-    }
     let mut moved = receivers.clone();
     for receiver in &mut moved {
         receiver.surface.x += 0.125;
         receiver.sequence += 73;
     }
     wave.replace_receivers(&moved);
-    wave.advance(1, 0, ticket);
+    wave.advance(1, 0);
     let mut fresh = WaveHarness::new(&gpu, &moved, 65);
-    fresh.advance(1, 0, ticket);
+    fresh.advance(1, 0);
     assert_eq!(
         wave.read(),
         fresh.read(),
@@ -308,10 +299,10 @@ fn view_wave_boundaries_preserve_paths_and_reject_stale_state() {
         receiver.face = u32::MAX;
     }
     wave.replace_receivers(&moved);
-    wave.advance(1, 0, ticket);
+    wave.advance(1, 0);
     let (records, states) = wave.read();
     assert!(records.iter().all(|&word| word == 0));
-    assert!(states.chunks_exact(32).all(|state| state[19] == 4));
+    assert!(states.chunks_exact(TAIL_WORDS).all(|state| state[15] == 4));
 }
 
 #[test]
@@ -334,7 +325,7 @@ fn view_wave_uncached_tails_reach_the_multibounce_solution() {
         // No shader depth cutoff. This host bound fails the test rather than
         // publishing partial light if a path is still alive after 192 hits.
         for turn in 1..=64 {
-            wave.advance(3, 0, UVec4::ONE);
+            wave.advance(3, 0);
             let (records, states) = wave.read();
             if completed(&records, &states) {
                 longest = longest.max(turn);
@@ -345,11 +336,11 @@ fn view_wave_uncached_tails_reach_the_multibounce_solution() {
         let records = result.expect("all paths must finish by roulette/cache/escape");
         // The matched prefix at 64 hits is only a reference for this fixture:
         // all these paths finished earlier, so its terminal mixture is unused.
-        let reference = view_paths_with_depth(&gpu, &receivers, 1024, 64);
+        let (reference, _) = view_paths_with_depth(&gpu, &receivers, 1024, 64);
         compare_records(&reference, &records);
         for record in records.chunks_exact(PATH_WORDS) {
-            assert_eq!(record[23], 1);
-            let value = vector(&record[20..]) + vector(&record[24..]);
+            assert_eq!(record[11], 1);
+            let value = vector(&record[8..]) + vector(&record[12..]);
             for band in 0..3 {
                 sum[band] += f64::from(value[band]);
             }

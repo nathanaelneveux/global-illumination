@@ -196,13 +196,7 @@ impl Budget {
         }
     }
 
-    pub fn begin_frame(
-        &mut self,
-        device: &RenderDevice,
-        elapsed: f32,
-        share: f32,
-        view_first: bool,
-    ) {
+    pub fn begin_frame(&mut self, device: &RenderDevice, elapsed: f32, share: f32) {
         if self.queries.is_none() {
             // Without timestamp queries the trace cannot be metered: a fixed,
             // conservative wave per frame instead of the time share.
@@ -302,16 +296,11 @@ impl Budget {
             self.cache_promotions += u64::from(counter(queue_words::CACHE_PROMOTIONS));
             let attempted = counter(queue_words::ATTEMPTED);
             if attempted > 0 && self.queries.is_some() {
-                // View-first owns the primary lighting budget, not just a
+                // The view tier owns the primary lighting budget, not just a
                 // distant supplement. Keep the wave bounded while allowing
                 // several sequential visits to a small visible working set.
-                let target = if view_first {
-                    (elapsed * 1000.0 * share).clamp(0.25, 4.0)
-                } else {
-                    1.0
-                };
-                let limit = if view_first { 65536 } else { 8192 };
-                self.wave_size = next_wave(self.wave_size, attempted, trace, target, limit);
+                let target = (elapsed * 1000.0 * share).clamp(0.25, 4.0);
+                self.wave_size = next_wave(self.wave_size, attempted, trace, target, 65536);
                 self.wave_cost = trace.max(0.01);
             }
             self.allowance += ticket.reserved - trace;
@@ -463,7 +452,7 @@ mod tests {
         let mut budget = super::Budget::new(&device, &queue);
         assert!(budget.queries.is_none());
         for _ in 0..3 {
-            budget.begin_frame(&device, 1.0 / 60.0, 0.15, true);
+            budget.begin_frame(&device, 1.0 / 60.0, 0.15);
             let (work, ticket) = budget.reserve();
             assert_eq!(
                 work,
@@ -491,7 +480,7 @@ mod tests {
     }
 
     #[test]
-    fn view_first_can_spend_its_share_beyond_one_visit_per_owner() {
+    fn a_wave_can_spend_its_share_beyond_one_visit_per_owner() {
         let mut size = 8192;
         for _ in 0..16 {
             size = next_wave(size, size, 1.0, 3.0, 65536);

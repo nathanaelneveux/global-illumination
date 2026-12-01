@@ -4,7 +4,7 @@ use bevy::prelude::*;
 use bevy::render::RenderSystems;
 use bevy::render::extract_resource::{ExtractResource, ExtractResourcePlugin};
 use bevy::render::render_asset::{RenderAssets, prepare_assets};
-use bevy::render::render_resource::{Buffer, ShaderType};
+use bevy::render::render_resource::{Buffer, BufferUsages, ShaderType};
 use bevy::render::storage::{GpuShaderBuffer, ShaderBuffer};
 use bevy::render::{Render, RenderApp};
 
@@ -263,15 +263,12 @@ pub fn install_render_assets(app: &mut App) {
         .world_mut()
         .resource_mut::<Assets<ShaderBuffer>>()
         .add(ShaderBuffer::from(vec![UVec4::ZERO; 4]));
+    let mut far = ShaderBuffer::with_size(super::gpu::view::DISPLAY_BYTES, default());
+    far.buffer_usage = BufferUsages::STORAGE | BufferUsages::COPY_DST | BufferUsages::COPY_SRC;
     let far = app
         .world_mut()
         .resource_mut::<Assets<ShaderBuffer>>()
-        .add(ShaderBuffer::from(vec![
-            UVec4::ZERO;
-            super::gpu::view::EMPTY_OUTPUT_BYTES
-                as usize
-                / 16
-        ]));
+        .add(far);
     let far_pixels =
         app.world_mut()
             .resource_mut::<Assets<ShaderBuffer>>()
@@ -406,7 +403,7 @@ pub const PRESENTATION_SHADER: Handle<Shader> =
 /// The `bevy_voxel_gi::presentation` module's source, for hosts composing
 /// shaders outside Bevy's asset pipeline (e.g. composition tests).
 pub fn presentation_shader_source() -> String {
-    super::gpu::include_traversal(include_str!("../shaders/voxel_gi_presentation.wesl"))
+    super::gpu::compose(include_str!("../shaders/voxel_gi_presentation.wesl"))
 }
 
 /// GI's bindings for a host material (104 and 106-111 of the material bind

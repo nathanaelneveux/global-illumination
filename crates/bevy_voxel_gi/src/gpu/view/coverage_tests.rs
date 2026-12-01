@@ -112,7 +112,7 @@ fn native_view_discovery_keeps_thin_surfaces_without_growing_storage() {
                     clip_from_world: world.inverse(),
                     viewport: UVec4::new(0, 0, 16, 16),
                     grid: UVec4::new(grid, grid, count, mask),
-                    history: UVec4::new(if frame == 0 { 0 } else { count }, mask, frame as u32, 1),
+                    history: UVec4::new(if frame == 0 { 0 } else { count }, mask, frame as u32, 0),
                     discovery: UVec4::new(
                         u32::from(frame > 0 && shift == previous_shift),
                         u32::from(frame > 0),
@@ -316,7 +316,7 @@ fn native_coarse_page_faces_are_one_receiver_per_block() {
             clip_from_world: world.inverse(),
             viewport: UVec4::new(0, 0, 16, 16),
             grid: UVec4::new(grid, grid, count, mask),
-            history: UVec4::new(if frame == 0 { 0 } else { count }, mask, frame as u32, 1),
+            history: UVec4::new(if frame == 0 { 0 } else { count }, mask, frame as u32, 0),
             discovery: UVec4::new(u32::from(frame == 1), u32::from(frame > 0), 0, 0),
             ..default()
         };

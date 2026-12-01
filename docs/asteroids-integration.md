@@ -1,9 +1,9 @@
-# Asteroids-redux integration experiment
+# Integration experiment: a private asteroid game
 
 > Historical integration report at `db5c02d`. The failures below belong to that revision. Coarse pages, host-material lighting functions and discovery interest bounds have since landed; large-world scene-build cost remains a current limitation. See [architecture](architecture.md) and [research priorities](research.md#after-01) for current behavior.
 
-Branch `experiment/voxel-gi` in `~/Developer/asteroids-redux` (local, not
-pushed), against GI at `db5c02d`. Goal: drop the crates into a second real BVW
+A branch of a private BVW asteroid game (not public), against GI at
+`db5c02d`. Goal: drop the crates into a second real BVW
 game unchanged and list what breaks. `ASTEROIDS_GI=0` runs the original
 material for comparison.
 
@@ -65,7 +65,7 @@ It compiled first time with no GI source changes.
    black pixels after a turn (about 7,700 vs 4,400) and a failed walk run;
    static differences were host content (the fork loads more horizon
    terrain). Freshly edited meshes appear before GI's geometry catches up.
-   The lab stays on crates.io 0.17 until this is fixed; asteroids-redux
+   The lab stays on crates.io 0.17 until this is fixed; the asteroid game
    uses the fork.
 
 ## Measurements

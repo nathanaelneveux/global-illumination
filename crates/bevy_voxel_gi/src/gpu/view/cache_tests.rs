@@ -145,7 +145,6 @@ impl Fixture {
                 &self.gpu.context.queue,
                 &crate::gpu::std430(&vec![Wave {
                     range: UVec4::new(0, visits, hits, 0),
-                    ticket: UVec4::ZERO,
                 }]),
             )
             .unwrap();
@@ -298,7 +297,7 @@ fn native_new_face_bootstrap_is_weak_and_does_not_restart_sampling() {
     let mask = f.camera.history[0].hash.capacity as u32 / 4 - 1;
     let mut control = Control {
         grid: UVec4::new(1, 1, 1, mask),
-        history: UVec4::new(1, mask, 1, 1),
+        history: UVec4::new(1, mask, 1, 0),
         cache: UVec4::new(cache.epoch, 100, 0, 0),
         ..default()
     };
@@ -443,12 +442,12 @@ fn native_new_face_bootstrap_is_weak_and_does_not_restart_sampling() {
         let path = crate::gpu::maintenance_tests::read_words(
             &f.gpu.context,
             &f.camera.history[0].paths.buffer,
-            128,
+            PATH_BYTES as u64,
         );
         assert_eq!(path[3], n - 1, "prior must not skip or repeat paths");
-        assert_eq!(path[23], 1, "fixture path must be known");
+        assert_eq!(path[11], 1, "fixture path must be known");
         for i in 0..3 {
-            sum[i] += f32::from_bits(path[20 + i]) + f32::from_bits(path[24 + i]);
+            sum[i] += f32::from_bits(path[8 + i]) + f32::from_bits(path[12 + i]);
         }
         let e = f.estimate();
         assert_eq!(f32::from_bits(e[3]), (n + 1) as f32);
@@ -497,11 +496,6 @@ fn native_two_way_cache_reserved_paths_match_furnace_energy() {
     let mut e = vec![0u32; 16];
     e[13] = 4;
     f.set_estimate(&e);
-    f.gpu.context.queue.write_buffer(
-        &f.camera.control.buffer,
-        super::CONTROL_VIEW_FIRST_OFFSET,
-        &1u32.to_le_bytes(),
-    );
     f.wave(32, 3);
     // Bound command-buffer size, as the runtime does with per-frame submits.
     // Thousands of Metal compute encoders in one submit can lose the device.
@@ -523,11 +517,11 @@ fn native_two_way_cache_reserved_paths_match_furnace_energy() {
     let tail = crate::gpu::maintenance_tests::read_words(
         &f.gpu.context,
         &f.camera.history[0].tails.buffer,
-        128,
+        TAIL_BYTES as u64,
     );
     assert_eq!(
         result[6],
-        16 + counters[2] + u32::from(tail[19] == 1),
+        16 + counters[2] + u32::from(tail[15] == 1),
         "unused reservations must not create path-length-dependent QMC gaps"
     );
     assert!(((mean - expected).abs() / expected).max_element() < 0.015);
@@ -551,7 +545,7 @@ fn native_two_way_cache_traces_each_sequence_once_across_owners() {
     let path = crate::gpu::maintenance_tests::read_words(
         &f.gpu.context,
         &f.camera.history[0].paths.buffer,
-        128,
+        PATH_BYTES as u64,
     );
     assert_eq!(path[3], before[6]);
     f.background();
@@ -565,7 +559,7 @@ fn native_two_way_cache_traces_each_sequence_once_across_owners() {
     let path = crate::gpu::maintenance_tests::read_words(
         &f.gpu.context,
         &f.camera.history[0].paths.buffer,
-        128,
+        PATH_BYTES as u64,
     );
     assert_eq!(path[3], worker[6]);
     assert_eq!(f.resident()[5], before[5] + 18);
@@ -659,9 +653,9 @@ fn native_two_way_cache_does_not_discard_long_paths_when_background_advances() {
     let independent = crate::gpu::maintenance_tests::read_words(
         &f.gpu.context,
         &f.camera.history[0].tails.buffer,
-        128,
+        TAIL_BYTES as u64,
     );
-    assert_eq!(independent[19], 1);
+    assert_eq!(independent[15], 1);
     let first = f.resident()[6];
     f.pass("load", None);
     assert_eq!(
@@ -675,17 +669,17 @@ fn native_two_way_cache_does_not_discard_long_paths_when_background_advances() {
         crate::gpu::maintenance_tests::read_words(
             &f.gpu.context,
             &f.camera.history[0].tails.buffer,
-            128,
+            TAIL_BYTES as u64,
         )
     };
     assert_eq!(
-        read_tail(&f)[19],
+        read_tail(&f)[15],
         1,
         "fixture must exercise an unfinished path"
     );
     let mut finished = false;
     for _ in 0..64 {
-        let old_bounce = read_tail(&f)[15];
+        let old_bounce = read_tail(&f)[11];
         f.background();
         let before = f.resident();
         f.wave(1, 1);
@@ -700,20 +694,20 @@ fn native_two_way_cache_does_not_discard_long_paths_when_background_advances() {
         let path = crate::gpu::maintenance_tests::read_words(
             &f.gpu.context,
             &f.camera.history[0].paths.buffer,
-            128,
+            PATH_BYTES as u64,
         );
         assert_eq!(
             path[3], first,
             "background work must not replace the unfinished path"
         );
         let tail = read_tail(&f);
-        if tail[19] == 2 {
+        if tail[15] == 2 {
             assert_eq!(f.resident()[5], before[5] + 1);
             finished = true;
             break;
         }
         assert_eq!(
-            tail[15],
+            tail[11],
             old_bounce + 1,
             "the path resumes rather than restarting"
         );
@@ -785,18 +779,16 @@ fn native_two_way_cache_rejects_stale_writes_and_obeys_retention() {
 }
 
 #[test]
-fn control_offsets_used_by_native_tests_match_the_encoded_layout() {
+fn the_epoch_offset_used_by_native_tests_matches_the_encoded_layout() {
     let bytes = crate::gpu::std430(&vec![Control {
-        history: UVec4::new(0, 0, 0, 0xdead),
         cache: UVec4::new(0xbeef, 0, 0, 0),
         ..default()
     }]);
-    let word = |offset: u64| {
-        let at = offset as usize;
-        u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap())
-    };
-    assert_eq!(word(super::CONTROL_VIEW_FIRST_OFFSET), 0xdead);
-    assert_eq!(word(super::CONTROL_EPOCH_OFFSET), 0xbeef);
+    let at = super::CONTROL_EPOCH_OFFSET as usize;
+    assert_eq!(
+        u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()),
+        0xbeef
+    );
 }
 
 #[test]

@@ -2,7 +2,9 @@
 //! publish atomically with retained measurements and display-only initialization.
 use super::{
     ReceiverField, SceneBuildResult, VoxelGiRuntime, VoxelGiSettings, VoxelGiStats,
-    advance_transport_revision, enqueue_urgent, history, page_of, probe_metrics,
+    advance_transport_revision,
+    color::LUMINANCE,
+    enqueue_urgent, history, page_of, probe_metrics,
     telemetry::GiWorkTimings,
     update_stats_from_counters,
     world::{PAGE_EDGE, SurfaceProbe, SurfaceProbeDescriptor},
@@ -405,10 +407,6 @@ fn finish_scene_page(
     );
 }
 
-fn luminance(value: Vec3) -> f32 {
-    0.2126 * value.x + 0.7152 * value.y + 0.0722 * value.z
-}
-
 /// GPU scan positions (each a voxel's six faces) per scene update. Edits past
 /// it get unknown flux, so their receivers use the distance curve instead.
 const FLUX_SCAN_BUDGET: usize = 16_384;
@@ -425,11 +423,11 @@ pub(super) fn finalize_change_flux(
     sources: &super::sources::TransportSources,
 ) {
     use super::geometry::ChangeKind;
-    let sky = luminance(sources.environment).max(
+    let sky = sources.environment.dot(LUMINANCE).max(
         sources
             .directional
             .iter()
-            .map(|light| 0.5 * luminance(light.radiance))
+            .map(|light| 0.5 * light.radiance.dot(LUMINANCE))
             .fold(0.0, f32::max),
     );
     let mut budget = FLUX_SCAN_BUDGET as u64;

@@ -1,11 +1,18 @@
 //! Worker-owned stable face slots. Allocation identity is distinct from scene
 //! freshness: unrelated streaming never resets a measurement. Geometry removal
 //! retires only affected regions; recycled slots are initialized before use.
+use super::super::color::LUMINANCE;
 use super::super::world::{AIR, FACE_OFFSETS, REGION_EDGE};
+use super::face_record::{
+    FACE_CUSTOM_DIRECT, FACE_DIRECT, FACE_MEAN, FACE_MOMENT, FACE_RECORDS, FACE_SAMPLES,
+    FACE_SHOWN, FACE_SHOWN_COPY, FACE_STAMPS, RESULT_RECORDS, SLOT_IDENTITY, SLOT_RECORDS,
+    SLOT_SCHEDULE, W, X, Y, Z, identity_word, slot_word, word,
+};
 use super::*;
 use bevy::platform::collections::{HashMap, HashSet};
 
-const RECORD_BYTES: usize = 144;
+/// One face's world-cache record (voxel_face_record.wgsl).
+const RECORD_BYTES: usize = FACE_RECORDS as usize * 16;
 /// Per-slot pre-merge statistics and merge revision (three uint4s).
 const CHECKPOINT_BYTES: usize = 48;
 /// Input word y: a seed index below this bit. Otherwise bit 30 requests a
@@ -13,21 +20,21 @@ const CHECKPOINT_BYTES: usize = 48;
 const NO_SEED: u32 = 0x8000_0000;
 const ROLLBACK: u32 = 0x4000_0000;
 const NO_CAP: u32 = 0x3fff_ffff;
-/// Per-slot GPU metadata, three uint4s: identity `(voxel.xyz, face |
-/// META_LIVE)` so GPU passes can address faces by slot alone, then
+/// Per-slot GPU metadata, `SLOT_RECORDS` uint4s: identity `(voxel.xyz,
+/// identity_word)` so GPU passes can address faces by slot alone, then
 /// scheduling and ranking records owned by GPU passes (zeroed at allocation).
-const META_BYTES: usize = 48;
-const META_WORDS: u32 = (META_BYTES / 4) as u32;
-const META_LIVE: u32 = 8;
+const META_BYTES: usize = SLOT_RECORDS as usize * 16;
+#[cfg(test)]
+const META_WORDS: u32 = SLOT_RECORDS * 4;
 /// GPU selection scratch: three 256-bucket histograms, thresholds,
 /// remainders, tie counters and the pick total.
 const SELECTION_WORDS: usize = 4 * 256 + 4 * 3 + 2;
 /// A statistics-mirror record: a header and six uint4s. The GPU emits at most
 /// `TraceWork::mirror_budget` per batch; the CPU merges only those.
-pub(super) const MIRROR_RECORD_BYTES: usize = 7 * 16;
+pub(super) const MIRROR_RECORD_BYTES: usize = (1 + RESULT_RECORDS as usize) * 16;
 const SEL_MIRRORS: u64 = 1037;
 static SHADER: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
-    include_retention(include_str!("../../shaders/voxel_accumulate.wgsl"))
+    super::compose(include_str!("../../shaders/voxel_accumulate.wgsl"))
 });
 type Key = (IVec3, usize);
 
@@ -42,8 +49,19 @@ struct Slot {
     material: u8,
     revision: u64,
     model_epoch: u64,
-    task_epoch: u64,
-    task_index: u32,
+}
+
+/// The world cache's per-batch uniform (`Controls` in voxel_accumulate.wgsl).
+#[derive(Clone, Copy, Default, ShaderType)]
+struct Controls {
+    counts: UVec4,
+    records: UVec4,
+    retention: Vec4,
+    schedule: UVec4,
+    focus: UVec4,
+    batch: UVec4,
+    edits: UVec4,
+    mirror: UVec4,
 }
 
 pub(super) struct ResidentAccumulator {
@@ -53,7 +71,6 @@ pub(super) struct ResidentAccumulator {
     free: Vec<u32>,
     high_water: u32,
     incarnation: u32,
-    task_epoch: u64,
     scene: Option<Arc<TransportScene>>,
     origin: Instant,
     shared_view_cache: bool,
@@ -82,7 +99,6 @@ pub(super) struct ResidentAccumulator {
     pub(super) events: Vec<super::super::retention::RetentionEvent>,
     event_bytes: Vec<u8>,
     event_count: u32,
-    publish_view_changes: bool,
     pub(super) view_changes: Vec<super::view::ViewChange>,
     measure_bytes: Vec<u8>,
     measure_entries: u32,
@@ -112,8 +128,6 @@ pub(super) struct ResidentAccumulator {
     mark_bindings: Option<CachedBindings<4>>,
     /// Slot index -> face, for decoding GPU picks.
     by_index: Vec<Option<Key>>,
-    /// GPU-picked faces (address, count after that merge) whose donor lists
-    /// the next batch builds: the CPU learns of a pick only at readback.
     /// GPU pick budget and CPU traced faces of the prepared batch.
     picks: u32,
     cpu_faces: u32,
@@ -200,7 +214,6 @@ impl ResidentAccumulator {
             free: Vec::new(),
             high_water: 0,
             incarnation: 0,
-            task_epoch: 0,
             scene: None,
             origin: Instant::now(),
             shared_view_cache: false,
@@ -240,7 +253,6 @@ impl ResidentAccumulator {
             events: Vec::new(),
             event_bytes: Vec::new(),
             event_count: 0,
-            publish_view_changes: false,
             view_changes: Vec::new(),
             measure_bytes: Vec::new(),
             measure_entries: 0,
@@ -360,26 +372,24 @@ impl ResidentAccumulator {
                 affected.insert(region);
                 affected.extend(FACE_OFFSETS.map(|normal| region + normal));
             }
+            let mut removed = Vec::new();
             for region in affected {
                 let Some(keys) = self.regions.get_mut(&region) else {
                     continue;
                 };
-                keys.retain(|key| {
-                    let present = scene.material_at(key.0).is_some_and(|m| m != AIR)
-                        && scene
-                            .material_at(key.0 + FACE_OFFSETS[key.1])
-                            .is_none_or(|m| m == AIR);
-                    if !present && let Some(slot) = self.slots.remove(key) {
-                        self.face_index.remove(key.0, key.1);
-                        self.free.push(slot.index);
-                        self.meta_writes.write(slot.index * META_WORDS + 3, 0);
-                        self.by_index[slot.index as usize] = None;
+                keys.retain(|&key| {
+                    let present = exposed(scene, key);
+                    if !present {
+                        removed.push(key);
                     }
                     present
                 });
                 if keys.is_empty() {
                     self.regions.remove(&region);
                 }
+            }
+            for key in removed {
+                self.release_slot(key);
             }
         }
         // Pages whose receivers were retired (receiver radius): release every
@@ -394,13 +404,7 @@ impl ResidentAccumulator {
                             continue;
                         };
                         for key in keys {
-                            let Some(slot) = self.slots.remove(&key) else {
-                                continue;
-                            };
-                            self.face_index.remove(key.0, key.1);
-                            self.free.push(slot.index);
-                            self.meta_writes.write(slot.index * META_WORDS + 3, 0);
-                            self.by_index[slot.index as usize] = None;
+                            self.release_slot(key);
                         }
                     }
                 }
@@ -410,10 +414,6 @@ impl ResidentAccumulator {
         self.input_bytes.clear();
         self.cap_bytes.clear();
         self.seed_bytes.clear();
-        self.task_epoch = self
-            .task_epoch
-            .checked_add(1)
-            .ok_or("resident task epoch exhausted")?;
         for job in &work.probes {
             let cap = work.faces[job.faces()]
                 .first()
@@ -435,48 +435,40 @@ impl ResidentAccumulator {
             }
             for face in &mut work.faces[job.faces()] {
                 let key = (face.voxel, face.face);
-                if !self.slots.contains_key(&key) {
-                    let slot = self.allocate_slot(key, face.material);
-                    self.slots.insert(key, slot);
-                }
-                let slot = self.slots.get_mut(&key).unwrap();
-                if slot.material != face.material {
-                    // Material replacement (the probe was relit).
-                    slot.material = face.material;
-                    self.meta_writes.write(
-                        slot.index * META_WORDS + 3,
-                        key.1 as u32 | META_LIVE | (u32::from(face.material) << 16),
-                    );
-                }
                 // GPU state is authoritative: only a new slot is seeded. A
                 // changed probe revision caps the GPU history (zero on a model
                 // reset). If the CPU rejected this face's last merged batch
                 // (selected before the change, in flight then), the GPU first
                 // undoes that merge, exactly as the CPU snapshot excludes it.
-                let mut seed = NO_SEED | NO_CAP;
-                if slot.incarnation == 0 {
-                    self.incarnation = self
-                        .incarnation
-                        .checked_add(1)
-                        .ok_or("resident allocation incarnation exhausted")?;
-                    slot.incarnation = self.incarnation;
-                    slot.revision = job.revision;
-                    slot.model_epoch = job.source_revision;
-                    self.meta_writes
-                        .write(slot.index * META_WORDS + 6, job.revision as u32);
-                    seed = (self.seed_bytes.len() / RECORD_BYTES) as u32;
-                    encode_seed(&mut self.seed_bytes, face, slot.incarnation, self.origin);
-                } else if slot.revision != job.revision
-                    || (job.restart && slot.model_epoch != job.source_revision)
-                {
-                    slot.revision = job.revision;
-                    slot.model_epoch = job.source_revision;
-                    self.meta_writes
-                        .write(slot.index * META_WORDS + 6, job.revision as u32);
-                    // The explicit relight/stale/source cap (zero on restart),
-                    // never the CPU's count: that mirror can lag the GPU.
-                    seed = NO_SEED | face.revision_cap.min(NO_CAP);
-                }
+                let (slot, mut seed) = match self.slots.get_mut(&key) {
+                    None => self.allocate_slot(key, face, job.revision, job.source_revision)?,
+                    Some(slot) => {
+                        if slot.material != face.material {
+                            // Material replacement (the probe was relit).
+                            slot.material = face.material;
+                            self.meta_writes.write(
+                                slot_word(slot.index, SLOT_IDENTITY, W),
+                                identity_word(key.1, face.material),
+                            );
+                        }
+                        let mut seed = NO_SEED | NO_CAP;
+                        if slot.revision != job.revision
+                            || (job.restart && slot.model_epoch != job.source_revision)
+                        {
+                            slot.revision = job.revision;
+                            slot.model_epoch = job.source_revision;
+                            self.meta_writes.write(
+                                slot_word(slot.index, SLOT_SCHEDULE, Z),
+                                job.revision as u32,
+                            );
+                            // The explicit relight/stale/source cap (zero on
+                            // restart), never the CPU's count: that mirror can
+                            // lag the GPU.
+                            seed = NO_SEED | face.revision_cap.min(NO_CAP);
+                        }
+                        (*slot, seed)
+                    }
+                };
                 face.resident = UVec2::new(slot.index, slot.incarnation);
                 if seed >= NO_SEED && face.rollback && !work.shared_view_cache {
                     // Shared RGB history has additional render-queue merges.
@@ -494,10 +486,8 @@ impl ResidentAccumulator {
                         address: face.resident,
                     });
                 }
-                let task_index = self.input_bytes.len() / 16;
-                slot.task_epoch = self.task_epoch;
-                slot.task_index = task_index as u32;
-                for word in [slot.index, seed, face.history_cap, task_index as u32] {
+                let task_index = (self.input_bytes.len() / 16) as u32;
+                for word in [slot.index, seed, face.history_cap, task_index] {
                     self.input_bytes.extend_from_slice(&word.to_le_bytes());
                 }
             }
@@ -510,44 +500,27 @@ impl ResidentAccumulator {
             let key = (ensure.face.voxel, ensure.face.face);
             // The scene may have dropped the face since publication; only the
             // current surface gets a slot, or retirement would never see it.
-            let present = scene.material_at(key.0).is_some_and(|m| m != AIR)
-                && scene
-                    .material_at(key.0 + FACE_OFFSETS[key.1])
-                    .is_none_or(|m| m == AIR);
-            if !present {
+            if !exposed(scene, key) {
                 continue;
             }
-            // Already resident (a probe recreated on the CPU, or traced
-            // first): the request still learns the slot's address.
-            if let Some(slot) = self.slots.get(&key) {
-                if slot.incarnation != 0 {
-                    self.bindings.push(ResidentBinding {
-                        voxel: key.0,
-                        face: key.1,
-                        revision: ensure.revision,
-                        source_revision: ensure.source_revision,
-                        address: UVec2::new(slot.index, slot.incarnation),
-                    });
+            let slot = match self.slots.get(&key) {
+                // Already resident (a probe recreated on the CPU, or traced
+                // first): the request still learns the slot's address.
+                Some(&slot) => slot,
+                None => {
+                    let (slot, seed) = self.allocate_slot(
+                        key,
+                        &ensure.face,
+                        ensure.revision,
+                        ensure.source_revision,
+                    )?;
+                    // Seed-only record: no trace task, no cap.
+                    for word in [slot.index, seed, u32::MAX, u32::MAX] {
+                        self.ensure_bytes.extend_from_slice(&word.to_le_bytes());
+                    }
+                    slot
                 }
-                continue;
-            }
-            let mut slot = self.allocate_slot(key, ensure.face.material);
-            self.incarnation = self
-                .incarnation
-                .checked_add(1)
-                .ok_or("resident allocation incarnation exhausted")?;
-            slot.incarnation = self.incarnation;
-            slot.revision = ensure.revision;
-            slot.model_epoch = ensure.source_revision;
-            self.meta_writes
-                .write(slot.index * META_WORDS + 6, ensure.revision as u32);
-            let seed = (self.seed_bytes.len() / RECORD_BYTES) as u32;
-            encode_seed(
-                &mut self.seed_bytes,
-                &ensure.face,
-                slot.incarnation,
-                self.origin,
-            );
+            };
             self.bindings.push(ResidentBinding {
                 voxel: key.0,
                 face: key.1,
@@ -555,11 +528,6 @@ impl ResidentAccumulator {
                 source_revision: ensure.source_revision,
                 address: UVec2::new(slot.index, slot.incarnation),
             });
-            // Seed-only record: no trace task, no cap.
-            for word in [slot.index, seed, u32::MAX, u32::MAX] {
-                self.ensure_bytes.extend_from_slice(&word.to_le_bytes());
-            }
-            self.slots.insert(key, slot);
         }
         // GPU picks append after the CPU's traced faces: unused records stay
         // 0xffffffff, which every pass skips.
@@ -587,29 +555,27 @@ impl ResidentAccumulator {
                 .upload(device, queue, &self.index_scatter_bytes)?;
         }
         self.inputs.upload(device, queue, &self.input_bytes)?;
-        {
-            let previous = self.checkpoint.buffer.clone();
-            let capacity = self.checkpoint.capacity;
-            if self.checkpoint.ensure(
-                device,
-                (self.high_water as usize * CHECKPOINT_BYTES).max(16),
-            )? {
-                let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("Preserve GI merge checkpoints during growth"),
-                });
-                encoder.copy_buffer_to_buffer(&previous, 0, &self.checkpoint.buffer, 0, capacity);
-                queue.submit([encoder.finish()]);
-            }
-        }
+        self.checkpoint.grow_preserving(
+            device,
+            queue,
+            self.high_water as usize * CHECKPOINT_BYTES,
+        )?;
         self.seeds.upload(device, queue, &self.seed_bytes)?;
         self.events.append(&mut work.retention_events);
-        self.publish_view_changes = work.view_transport;
         let footprints = if self.trace_footprints {
             plan_footprints(&mut self.events)
         } else {
             Vec::new()
         };
-        let encoded = encode_events(&mut self.event_bytes, &mut self.measure_bytes, &self.events);
+        // With no world receivers there is no outgoing-light measurement.
+        // Zero observations are not evidence of a dark edit: advertise
+        // unknown flux so all consumers use the shared distance rule.
+        let encoded = encode_events(
+            &mut self.event_bytes,
+            &mut self.measure_bytes,
+            &self.events,
+            self.high_water > 0,
+        );
         self.footprint_count = footprints.len() as u32;
         self.footprint_threads =
             encode_footprints(&mut self.footprint_bytes, &footprints, &self.events);
@@ -624,28 +590,9 @@ impl ResidentAccumulator {
             }
             self.footprint_sums.upload(device, queue, &sums)?;
         }
-        if self.high_water == 0 {
-            // With no world receivers there is no outgoing-light measurement.
-            // Zero observations are not evidence of a dark edit: advertise
-            // unknown flux so all consumers use the shared distance rule.
-            for bound in self.event_bytes[encoded.events as usize * 48..].chunks_exact_mut(32) {
-                let kind = u32::from_le_bytes(bound[28..32].try_into().unwrap());
-                if kind & 7 == 6 {
-                    bound[28..32].copy_from_slice(&(kind & !7).to_le_bytes());
-                }
-            }
-        }
         self.event_count = encoded.events;
-        self.measure_entries = if self.high_water == 0 {
-            0
-        } else {
-            encoded.entries
-        };
-        self.measure_positions = if self.high_water == 0 {
-            0
-        } else {
-            encoded.positions
-        };
+        self.measure_entries = encoded.entries;
+        self.measure_positions = encoded.positions;
         if self.event_count > 0 {
             self.events_buffer
                 .upload(device, queue, &self.event_bytes)?;
@@ -659,27 +606,18 @@ impl ResidentAccumulator {
         self.mirror_budget = work.mirror_budget.max(1);
         self.mirror_out
             .ensure(device, self.mirror_budget as usize * MIRROR_RECORD_BYTES)?;
+        // Keys persist across batches (rotating classification): keep them
+        // through growth; new slots have none until classified. Keys never
+        // written (including the initial allocation's, which read zero:
+        // nearest coverage) start as none.
+        let valid = self.slot_keys_valid.min(self.slot_keys.capacity);
+        if self
+            .slot_keys
+            .grow_preserving(device, queue, self.high_water as usize * 4)?
         {
-            // Keys persist across batches (rotating classification): keep
-            // them through growth; new slots have none until classified.
-            let previous = self.slot_keys.buffer.clone();
-            let capacity = self.slot_keys.capacity;
-            if self
-                .slot_keys
-                .ensure(device, (self.high_water as usize * 4).max(16))?
-            {
-                let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("Preserve GI selection keys during growth"),
-                });
-                encoder.copy_buffer_to_buffer(&previous, 0, &self.slot_keys.buffer, 0, capacity);
-                queue.submit([encoder.finish()]);
-                // Keys never written (including the initial allocation's,
-                // which read zero: nearest coverage) start as none.
-                let valid = self.slot_keys_valid.min(capacity);
-                let fresh = vec![0xff; (self.slot_keys.capacity - valid) as usize];
-                queue.write_buffer(&self.slot_keys.buffer, valid, &fresh);
-                self.slot_keys_valid = self.slot_keys.capacity;
-            }
+            let fresh = vec![0xff; (self.slot_keys.capacity - valid) as usize];
+            queue.write_buffer(&self.slot_keys.buffer, valid, &fresh);
+            self.slot_keys_valid = self.slot_keys.capacity;
         }
         let chunk = self.high_water.div_ceil(4);
         let first = (work.batch_id % 4) * chunk;
@@ -687,20 +625,8 @@ impl ResidentAccumulator {
             first.min(self.high_water),
             (first + chunk).min(self.high_water),
         );
-        {
-            let previous = self.meta.buffer.clone();
-            let capacity = self.meta.capacity;
-            if self
-                .meta
-                .ensure(device, (self.high_water as usize * META_BYTES).max(16))?
-            {
-                let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("Preserve GI slot metadata during growth"),
-                });
-                encoder.copy_buffer_to_buffer(&previous, 0, &self.meta.buffer, 0, capacity);
-                queue.submit([encoder.finish()]);
-            }
-        }
+        self.meta
+            .grow_preserving(device, queue, self.high_water as usize * META_BYTES)?;
         if self.meta_writes.count > 0 {
             self.meta_scatter
                 .upload(device, queue, &self.meta_writes.bytes)?;
@@ -708,66 +634,73 @@ impl ResidentAccumulator {
         let milliseconds = self.origin.elapsed().as_millis() as u32;
         #[cfg(test)]
         let milliseconds = self.clock_ms.unwrap_or(milliseconds);
-        let control = [
-            self.cpu_faces + self.picks,
-            samples,
-            milliseconds,
-            if work.history_limit == 0 {
-                HISTORY_LIMIT
-            } else {
-                work.history_limit.min(HISTORY_LIMIT)
-            },
-            work.response_seconds.max(0.001).to_bits(),
-            (self.input_bytes.len() / 16) as u32,
-            0, // reserved (was world display reconstruction)
-            0,
-            0, // reserved (was the render transition clock)
-            0,
-            if work.history_recency >= 1.0 {
-                work.history_recency.to_bits()
-            } else {
-                1.0f32.to_bits()
-            },
-            work.measured_retention.max(0.0).to_bits(),
-            0,
-            self.event_count,
-            self.high_water,
-            (super::super::retention::INFLUENCE_RADIUS as u32).pow(2),
-            work.transport_revision as u32,
-            work.stable_error.to_bits(),
-            work.stable_samples,
-            work.audit_ms,
-            work.focus.x as u32,
-            work.focus.y as u32,
-            work.focus.z as u32,
-            self.picks,
-            self.cpu_faces,
-            work.batch_id,
-            self.classify_range.0,
-            self.classify_range.1,
-            self.measure_positions,
-            self.measure_entries,
-            (super::super::geometry::MEASURED_RELIGHT_RADIUS as u32).pow(2),
-            (super::super::geometry::RELIGHT_RADIUS as u32).pow(2),
-            self.mirror_budget,
-            0,
-            0,
-            0,
-        ];
-        self.control.upload(
-            device,
-            queue,
-            &control
-                .into_iter()
-                .flat_map(u32::to_le_bytes)
-                .collect::<Vec<_>>(),
-        )?;
+        let controls = Controls {
+            counts: UVec4::new(
+                self.cpu_faces + self.picks,
+                samples,
+                milliseconds,
+                if work.history_limit == 0 {
+                    HISTORY_LIMIT
+                } else {
+                    work.history_limit.min(HISTORY_LIMIT)
+                },
+            ),
+            records: UVec4::new(
+                (self.input_bytes.len() / 16) as u32,
+                self.event_count,
+                self.high_water,
+                (super::super::retention::INFLUENCE_RADIUS as u32).pow(2),
+            ),
+            retention: Vec4::new(
+                work.response_seconds.max(0.001),
+                if work.history_recency >= 1.0 {
+                    work.history_recency
+                } else {
+                    1.0
+                },
+                work.measured_retention.max(0.0),
+                0.0,
+            ),
+            schedule: UVec4::new(
+                work.transport_revision as u32,
+                work.stable_error.to_bits(),
+                work.stable_samples,
+                work.audit_ms,
+            ),
+            focus: UVec4::new(
+                work.focus.x as u32,
+                work.focus.y as u32,
+                work.focus.z as u32,
+                self.picks,
+            ),
+            batch: UVec4::new(
+                self.cpu_faces,
+                work.batch_id,
+                self.classify_range.0,
+                self.classify_range.1,
+            ),
+            edits: UVec4::new(
+                self.measure_positions,
+                self.measure_entries,
+                (super::super::geometry::MEASURED_RELIGHT_RADIUS as u32).pow(2),
+                (super::super::geometry::RELIGHT_RADIUS as u32).pow(2),
+            ),
+            mirror: UVec4::new(self.mirror_budget, 0, 0, 0),
+        };
+        self.control.upload(device, queue, &std430(&controls))?;
         Ok(())
     }
 
-    /// A free slot for `key`, registered in the region map and face index.
-    /// Seeding is the caller's.
-    fn allocate_slot(&mut self, key: Key, material: u8) -> Slot {
+    /// A free slot for `key`, registered in the region map, face index and
+    /// slot map, and seeded from `face` under a new incarnation. Returns the
+    /// slot and its seed's index.
+    fn allocate_slot(
+        &mut self,
+        key: Key,
+        face: &super::super::work::FaceWork,
+        revision: u64,
+        source_revision: u64,
+    ) -> Result<(Slot, u32), String> {
         let region = key.0.div_euclid(IVec3::splat(REGION_EDGE as i32));
         self.regions.entry(region).or_default().insert(key);
         let index = self.free.pop().unwrap_or_else(|| {
@@ -780,12 +713,12 @@ impl ResidentAccumulator {
             self.by_index.resize(index as usize + 1, None);
         }
         self.by_index[index as usize] = Some(key);
-        let base = index * META_WORDS;
+        let base = slot_word(index, SLOT_IDENTITY, X);
         for (word, value) in [
             key.0.x as u32,
             key.0.y as u32,
             key.0.z as u32,
-            key.1 as u32 | META_LIVE | (u32::from(material) << 16),
+            identity_word(key.1, face.material),
             0,
             0,
             0,
@@ -800,15 +733,35 @@ impl ResidentAccumulator {
         {
             self.meta_writes.write(base + word as u32, value);
         }
-        Slot {
+        self.incarnation = self
+            .incarnation
+            .checked_add(1)
+            .ok_or("resident allocation incarnation exhausted")?;
+        let slot = Slot {
             index,
-            incarnation: 0,
-            material,
-            revision: u64::MAX,
-            model_epoch: u64::MAX,
-            task_epoch: 0,
-            task_index: 0,
-        }
+            incarnation: self.incarnation,
+            material: face.material,
+            revision,
+            model_epoch: source_revision,
+        };
+        self.meta_writes
+            .write(slot_word(index, SLOT_SCHEDULE, Z), revision as u32);
+        let seed = (self.seed_bytes.len() / RECORD_BYTES) as u32;
+        encode_seed(&mut self.seed_bytes, face, slot.incarnation, self.origin);
+        self.slots.insert(key, slot);
+        Ok((slot, seed))
+    }
+
+    /// Frees `key`'s slot, if it has one, and clears its GPU identity.
+    fn release_slot(&mut self, key: Key) {
+        let Some(slot) = self.slots.remove(&key) else {
+            return;
+        };
+        self.face_index.remove(key.0, key.1);
+        self.free.push(slot.index);
+        self.meta_writes
+            .write(slot_word(slot.index, SLOT_IDENTITY, W), 0);
+        self.by_index[slot.index as usize] = None;
     }
 
     /// The material table's luminance albedo and emission, for measuring
@@ -818,11 +771,10 @@ impl ResidentAccumulator {
         context: &GpuTransportDevice,
         materials: &VoxelGiMaterials,
     ) -> Result<(), String> {
-        let w = Vec3::new(0.2126, 0.7152, 0.0722);
         let values: Vec<[f32; 2]> = (0..=u8::MAX)
             .map(|i| {
                 let m = materials.get(i);
-                [w.dot(m.diffuse), w.dot(m.emission)]
+                [LUMINANCE.dot(m.diffuse), LUMINANCE.dot(m.emission)]
             })
             .collect();
         if values != self.material_light_values {
@@ -864,11 +816,12 @@ impl ResidentAccumulator {
         (self.slots.get(&key)?.incarnation == incarnation).then_some(key)
     }
 
-    /// Measurements and face ownership read by path termination.
     /// Keep the index and its addressed measurements in one allocation
     /// generation. A render-view consumer may retain both across worker
     /// batches: growing just one would let an old index address recycled slots
-    /// or a new index address beyond an old measurement allocation.
+    /// or a new index address beyond an old measurement allocation. Ordinary
+    /// updates remain queue-ordered, in-place transactions. Only allocation
+    /// changes freeze an old pair; this is not a per-batch snapshot.
     fn ensure_cache_generation(&mut self, context: &GpuTransportDevice) -> Result<(), String> {
         let state_bytes = self.high_water as usize * RECORD_BYTES;
         let index_bytes = self.face_index.gpu_bytes();
@@ -900,8 +853,6 @@ impl ResidentAccumulator {
         Ok(())
     }
 
-    /// Ordinary updates remain queue-ordered, in-place transactions. Only
-    /// allocation changes freeze an old pair; this is not a per-batch snapshot.
     /// Threads and tasks of the prepared batch's shadow footprints.
     pub(super) fn footprints(&self) -> Option<(u32, u32)> {
         (self.footprint_count > 0).then_some((self.footprint_threads, self.footprint_count))
@@ -911,6 +862,7 @@ impl ResidentAccumulator {
         &self.events_buffer
     }
 
+    /// Measurements and face ownership read by path termination.
     pub(super) fn cache_buffers(&self) -> (&UploadBuffer, &UploadBuffer) {
         (&self.state, &self.face_index_buffer)
     }
@@ -933,11 +885,8 @@ impl ResidentAccumulator {
         count: usize,
         timestamps: Option<&wgpu::QuerySet>,
     ) {
-        let view_event_count = if self.publish_view_changes {
-            self.event_count
-        } else {
-            0
-        };
+        // Read before the retention pass below consumes the events.
+        let view_event_count = self.event_count;
         let bindings = cached_bindings(
             &mut self.prepare_bindings,
             device,
@@ -980,11 +929,8 @@ impl ResidentAccumulator {
         });
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("GI resident task preparation"),
-            timestamp_writes: timestamps.map(|query_set| wgpu::ComputePassTimestampWrites {
-                query_set,
-                beginning_of_pass_write_index: Some(0),
-                end_of_pass_write_index: Some(1),
-            }),
+            timestamp_writes: timestamps
+                .map(|query_set| pass_timestamps(query_set, PREPARE_TIMING)),
         });
         // Face-index changes land before the trace pass reads the index.
         if let Some(scatter) = &scatter_bindings {
@@ -1094,13 +1040,9 @@ impl ResidentAccumulator {
         // may revoke stability), before the traced faces' changes are marked.
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("GI resident selection"),
-            timestamp_writes: timestamps.filter(|_| self.picks > 0).map(|query_set| {
-                wgpu::ComputePassTimestampWrites {
-                    query_set,
-                    beginning_of_pass_write_index: Some(6),
-                    end_of_pass_write_index: Some(7),
-                }
-            }),
+            timestamp_writes: timestamps
+                .filter(|_| self.picks > 0)
+                .map(|query_set| pass_timestamps(query_set, SELECTION_TIMING)),
         });
         if self.picks > 0 {
             let classify = cached_bindings(
@@ -1201,16 +1143,22 @@ impl ResidentAccumulator {
         );
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("GI resident accumulation"),
-            timestamp_writes: timestamps.map(|query_set| wgpu::ComputePassTimestampWrites {
-                query_set,
-                beginning_of_pass_write_index: Some(4),
-                end_of_pass_write_index: Some(5),
-            }),
+            timestamp_writes: timestamps
+                .map(|query_set| pass_timestamps(query_set, ACCUMULATE_TIMING)),
         });
         pass.set_pipeline(&self.accumulate);
         pass.set_bind_group(0, &**bindings, &[]);
         pass.dispatch_workgroups((count as u32).div_ceil(64), 1, 1);
     }
+}
+
+/// Whether `scene` still has the face: a solid voxel with air or unloaded
+/// space beyond it.
+fn exposed(scene: &TransportScene, (voxel, face): Key) -> bool {
+    scene.material_at(voxel).is_some_and(|m| m != AIR)
+        && scene
+            .material_at(voxel + FACE_OFFSETS[face])
+            .is_none_or(|m| m == AIR)
 }
 
 /// Changed boxes per batch whose shadows the GPU traces; the rest keep only
@@ -1319,7 +1267,9 @@ fn encode_footprints(
 
 /// Event headers `(union.min, flags) (union.max, 0) (cap, 0, first bound,
 /// bounds)`, then bounds `(min, flux) (max, kind | top << 3)`. Kinds: 0
-/// unknown, 1 unload, 2 load, 3 edit, 4 light. Tops saturate to 28 bits (an
+/// unknown, 1 unload, 2 load, 3 edit, 4 light, 5 sphere, 6 edit whose flux
+/// `measure_edits` measures (`finish_edits` makes it 3 or 0); unless
+/// `measurable`, such an edit is unknown. Tops saturate to 28 bits (an
 /// air-only load's i32::MIN replaces no sky either way). Flag bit 1: a source
 /// change; `cap` applies everywhere and its bounds are spheres
 /// `(center, radius^2)` (f32), within which the cap is 4.
@@ -1327,6 +1277,7 @@ fn encode_events(
     bytes: &mut Vec<u8>,
     measures: &mut Vec<u8>,
     events: &[super::super::retention::RetentionEvent],
+    measurable: bool,
 ) -> EncodedEvents {
     use super::super::geometry::ChangeKind;
     bytes.clear();
@@ -1374,7 +1325,9 @@ fn encode_events(
                 ChangeKind::Unload => (1, 0),
                 ChangeKind::Load { top } => (2, (saturate(top) as u32) << 3),
                 ChangeKind::Edit { measure, voxels } => {
-                    if measure {
+                    let kind = if !measure {
+                        3
+                    } else if measurable {
                         // One-voxel margin scan, measured by `measure_edits`.
                         let min = b.min - IVec3::ONE;
                         let size = (b.max - b.min + IVec3::splat(3)).as_uvec3();
@@ -1388,8 +1341,11 @@ fn encode_events(
                         }
                         entries += 1;
                         positions += count;
-                    }
-                    (if measure { 6 } else { 3 }, u32::from(urgent) << 3)
+                        6
+                    } else {
+                        0
+                    };
+                    (kind, u32::from(urgent) << 3)
                 }
                 ChangeKind::Light => (4, 0),
             };
@@ -1429,49 +1385,42 @@ fn encode_seed(
     incarnation: u32,
     origin: Instant,
 ) {
+    // Unwritten words stay zero: the unused ones, each spectrum's w, and
+    // FACE_SUNLIGHT (no corner sunlight seen yet).
     let mut words = [0_u32; RECORD_BYTES / 4];
-    for (base, energy) in [
-        (0, face.radiance),
-        (8, face.second_moment),
-        (16, face.direct),
-    ] {
-        for (i, value) in spectrum_vec(energy)
-            .to_array()
-            .into_iter()
-            .chain([0.0])
-            .enumerate()
-        {
-            words[base + i] = value.to_bits();
+    let mut put = |record, component, values: &[f32]| {
+        for (i, value) in values.iter().enumerate() {
+            words[word(record, component) + i] = value.to_bits();
         }
-    }
-    words[5] = face.samples;
-    words[6] = face.sequence;
-    for (i, value) in face.custom_direct.to_array().into_iter().enumerate() {
-        words[21 + i] = value.to_bits();
-    }
-    for (i, value) in face.presentation.to_array().into_iter().enumerate() {
-        words[24 + i] = value.to_bits();
-    }
-    words[28] = incarnation;
+    };
+    put(FACE_MEAN, X, &face.radiance.to_array());
+    put(FACE_MOMENT, X, &face.second_moment.to_array());
+    put(FACE_DIRECT, X, &face.direct.to_array());
+    put(FACE_CUSTOM_DIRECT, Y, &face.custom_direct.to_array());
+    let shown = face.presentation.to_array();
+    put(FACE_SHOWN, X, &shown);
     // Initialize final presentation even before the first accumulation pass.
-    words[7] = words[24];
-    words[13] = words[25];
-    words[14] = words[26];
-    words[15] = words[27];
-    // Record 8: the corner sunlight word the view tier last saw (none yet).
+    put(FACE_SAMPLES, W, &shown[..1]);
+    put(FACE_SHOWN_COPY, Y, &shown[1..]);
+    words[word(FACE_SAMPLES, Y)] = face.samples;
+    words[word(FACE_SAMPLES, Z)] = face.sequence;
+    words[word(FACE_STAMPS, X)] = incarnation;
+    // FACE_STAMPS .y/.z: the temporal clock (worker-clock ms of the last
+    // measurement) and its valid flag.
     if let Some(time) = face.updated_at {
-        words[29] = if time >= origin {
+        words[word(FACE_STAMPS, Y)] = if time >= origin {
             time.duration_since(origin).as_millis() as u32
         } else {
             0_u32.wrapping_sub(origin.duration_since(time).as_millis() as u32)
         };
-        words[30] = 1;
+        words[word(FACE_STAMPS, Z)] = 1;
     }
     bytes.extend(words.into_iter().flat_map(u32::to_le_bytes));
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::face_record::LIVE;
     use super::*;
 
     fn assert_slot_metadata(gpu: &GpuTracer) {
@@ -1490,7 +1439,7 @@ mod tests {
                     key.0.x as u32,
                     key.0.y as u32,
                     key.0.z as u32,
-                    key.1 as u32 | META_LIVE
+                    key.1 as u32 | LIVE
                 ],
                 "slot {}",
                 slot.index
@@ -1500,7 +1449,7 @@ mod tests {
         for (index, live) in live.into_iter().enumerate() {
             if !live {
                 let flags = words[index * META_WORDS as usize + 3];
-                assert_eq!(flags & META_LIVE, 0, "freed slot {index} still live");
+                assert_eq!(flags & LIVE, 0, "freed slot {index} still live");
             }
         }
     }
@@ -1547,6 +1496,68 @@ mod tests {
         drop(mapped);
         buffer.unmap();
         words
+    }
+
+    #[test]
+    fn controls_mirror_the_shader() {
+        let m = UVec4::splat;
+        let controls = Controls {
+            counts: m(1),
+            records: m(2),
+            retention: Vec4::splat(3.0),
+            schedule: m(4),
+            focus: m(5),
+            batch: m(6),
+            edits: m(7),
+            mirror: m(8),
+        };
+        crate::gpu::reflect::assert_mirrors(
+            &std430(&controls),
+            crate::gpu::reflect::Reflection::new(&SHADER).layout("Controls"),
+            &[
+                "counts",
+                "records",
+                "retention",
+                "schedule",
+                "focus",
+                "batch",
+                "edits",
+                "mirror",
+            ],
+        );
+    }
+
+    #[test]
+    fn face_record_mirrors_the_shader() {
+        use super::super::face_index::SLOT_BITS;
+        use super::super::face_record::*;
+        let reflection = crate::gpu::reflect::Reflection::new(&SHADER);
+        for (name, value) in [
+            ("FACE_RECORDS", FACE_RECORDS),
+            ("RESULT_RECORDS", RESULT_RECORDS),
+            ("FACE_MEAN", FACE_MEAN),
+            ("FACE_SAMPLES", FACE_SAMPLES),
+            ("FACE_MOMENT", FACE_MOMENT),
+            ("FACE_SHOWN_COPY", FACE_SHOWN_COPY),
+            ("FACE_DIRECT", FACE_DIRECT),
+            ("FACE_CUSTOM_DIRECT", FACE_CUSTOM_DIRECT),
+            ("FACE_SHOWN", FACE_SHOWN),
+            ("FACE_STAMPS", FACE_STAMPS),
+            ("READBACK_COUNT", READBACK_COUNT),
+            ("SETTLED", SETTLED),
+            ("SLOT_RECORDS", SLOT_RECORDS),
+            ("SLOT_IDENTITY", SLOT_IDENTITY),
+            ("SLOT_SCHEDULE", SLOT_SCHEDULE),
+            ("LIVE", LIVE),
+            ("MATERIAL_SHIFT", MATERIAL_SHIFT),
+            ("NO_SEED", NO_SEED),
+            ("ROLLBACK", ROLLBACK),
+            ("INPUT_CAP", NO_CAP),
+            ("INDEX_FACE_SHIFT", SLOT_BITS),
+            ("INDEX_SLOT", (1 << SLOT_BITS) - 1),
+        ] {
+            assert_eq!(reflection.constant(name), value, "{name}");
+        }
     }
 
     #[test]
@@ -2287,10 +2298,7 @@ mod tests {
             (IVec3::new(8, 4, 8), IVec3::new(10, 4, 10), 4)
         );
         // Nine voxels of white sunlight reflected by the floor's albedo.
-        let albedo = materials
-            .get(2)
-            .diffuse
-            .dot(Vec3::new(0.2126, 0.7152, 0.0722));
+        let albedo = materials.get(2).diffuse.dot(LUMINANCE);
         assert!(
             (flux - 9.0 * albedo).abs() <= 0.25 * 9.0 * albedo,
             "{flux} vs {}",
@@ -2452,7 +2460,6 @@ mod tests {
         assert!(events[0].urgent[0]);
         // The CPU statement of the measurement: the brightest outgoing
         // luminance (albedo times incident, plus emission) within one voxel.
-        let w = Vec3::new(0.2126, 0.7152, 0.0722);
         let light = |base: usize| {
             let v = |o: usize| {
                 Vec3::new(
@@ -2462,7 +2469,7 @@ mod tests {
                 )
             };
             if before[base + 5] & 0x7fff_ffff > 0 {
-                w.dot(v(base)) + w.dot(v(base + 16))
+                LUMINANCE.dot(v(base)) + LUMINANCE.dot(v(base + 16))
             } else {
                 0.0
             }
@@ -2473,8 +2480,10 @@ mod tests {
         for (key, slot) in &resident.slots {
             if (key.0 - edit).abs().max_element() <= 1 {
                 let base = slot.index as usize * (RECORD_BYTES / 4);
-                brightest =
-                    brightest.max(w.dot(material.diffuse) * light(base) + w.dot(material.emission));
+                brightest = brightest.max(
+                    LUMINANCE.dot(material.diffuse) * light(base)
+                        + LUMINANCE.dot(material.emission),
+                );
             }
         }
         assert!(brightest > 0.0);
@@ -2515,9 +2524,9 @@ mod tests {
                 )
             };
             let mean = v(base);
-            let variance = w.dot((v(base + 8) - mean * mean).max(Vec3::ZERO));
+            let variance = LUMINANCE.dot((v(base + 8) - mean * mean).max(Vec3::ZERO));
             let count = (before[base + 5] & 0x7fff_ffff) as f32;
-            let binds = w.dot(mean) < 0.05 * change || variance / (change * change) < count;
+            let binds = LUMINANCE.dot(mean) < 0.05 * change || variance / (change * change) < count;
             let expected = d2 <= 64.0 * 64.0 && binds;
             let marked = meta[(slot.index * META_WORDS + 11) as usize] & 0x4000_0000 != 0;
             // Single-precision boundary cases may differ; none in this fixture.

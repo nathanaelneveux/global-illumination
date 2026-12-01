@@ -1,25 +1,32 @@
 // Persistent measurement storage, independent of the ray estimator. Each face
-// owns nine uint4s: six result records, temporal RGB, metadata, and the view
-// tier's last corner sunlight word (record 8, `store_shared_faces`).
-// Readback is a snapshot of this state, never the authority for advancing rays.
-// schedule: (transport revision tag, stable error (f32), stable samples,
-// audit interval ms); focus: (voxel.xyz, GPU pick budget); batch: (CPU
-// traced faces, batch id (28 bits, never 0), first and end slot this
-// batch's rotating classification covers); edits: (positions to measure,
-// measure entries, urgent radius^2 for a measured / an unknown edit);
-// mirror: (statistics-mirror records per batch, ...).
+// owns FACE_RECORDS uint4s and each slot SLOT_RECORDS of metadata, named in
+// voxel_face_record.wgsl. Readback is a snapshot of this state, never the
+// authority for advancing rays.
+// counts: (faces this batch, samples per face, clock ms, history limit);
+// records: (input records, retention events, slot high water, retention
+// influence radius^2); retention: (response seconds, history recency,
+// measured-retention constant, unused); schedule: (transport revision tag,
+// stable error (f32), stable samples, audit interval ms); focus: (voxel.xyz,
+// GPU pick budget); batch: (CPU traced faces, batch id (28 bits, never 0),
+// first and end slot this batch's rotating classification covers); edits:
+// (positions to measure, measure entries, urgent radius^2 for a measured /
+// an unknown edit); mirror: (statistics-mirror records per batch, unused).
 struct Controls {
-    counts: vec4<u32>, options: vec4<u32>, display: vec4<u32>, limits: vec4<u32>,
-    schedule: vec4<u32>, focus: vec4<u32>, batch: vec4<u32>, edits: vec4<u32>,
-    mirror: vec4<u32>,
+    counts: vec4<u32>, records: vec4<u32>, retention: vec4<f32>, schedule: vec4<u32>,
+    focus: vec4<u32>, batch: vec4<u32>, edits: vec4<u32>, mirror: vec4<u32>,
 }
 @group(0) @binding(0) var<uniform> settings: Controls;
 @group(0) @binding(1) var<storage, read_write> tasks: array<vec4<u32>>;
 @group(0) @binding(2) var<storage, read_write> output: array<vec4<u32>>;
+// #include voxel_face_record.wgsl
 @group(0) @binding(3) var<storage, read_write> state: array<vec4<u32>>;
 // Per batch: CPU traced faces, then GPU pick records (written by
 // `select_emit`; unused ones stay 0xffffffff), then cap and seed records.
+// Word y's flags, below (`prepare` reads them; resident.rs mirrors them).
 @group(0) @binding(4) var<storage, read_write> inputs: array<vec4<u32>>;
+const NO_SEED: u32 = 0x80000000u;
+const ROLLBACK: u32 = 0x40000000u;
+const INPUT_CAP: u32 = 0x3fffffffu;
 @group(0) @binding(5) var<storage, read> seeds: array<vec4<u32>>;
 @group(0) @binding(8) var<storage, read_write> face_index: array<vec4<u32>>;
 @group(0) @binding(9) var<storage, read> index_scatter: array<u32>;
@@ -34,12 +41,9 @@ struct Controls {
 @group(0) @binding(12) var<storage, read_write> checkpoint: array<vec4<u32>>;
 @group(0) @binding(10) var<storage, read_write> scatter_target: array<u32>;
 @group(0) @binding(11) var<storage, read> word_scatter: array<u32>;
-// Per slot, three uint4s: (voxel.xyz, face | LIVE); (pending predicted
-// change (f32), schedule, revision tag, transport tag); and the ranking
-// record (noise per sample (f32), last merge ms, brightest visible band
-// (f32), measured (bit 31) | urgent (bit 30) | mirror stale (bit 29) | count). Schedule: bits 0-2 stable batches, bit 3 fresh,
-// bits 4-31 the batch of the last CPU job. Selection reads these and one
-// state word per slot, not the 144-byte state. See resident.rs META_BYTES.
+// Per slot, SLOT_RECORDS uint4s: SLOT_IDENTITY, SLOT_SCHEDULE and SLOT_RANK
+// (voxel_face_record.wgsl). Selection reads these and one state word per
+// slot, not the 144-byte state.
 @group(0) @binding(13) var<storage, read_write> slot_meta: array<vec4<u32>>;
 // Retention events: limits.y headers of three uint4s, then bounds records of
 // two uint4s. See resident.rs `encode_events`.
@@ -84,52 +88,53 @@ fn scatter_face_index(@builtin(global_invocation_id) id: vec3<u32>) {
 fn prepare(@builtin(global_invocation_id) id: vec3<u32>) {
     let control = settings.counts;
     let i = id.x;
-    if i >= settings.options.y { return; }
+    if i >= settings.records.x { return; }
     let input = inputs[i];
     if input.x == 0xffffffffu { return; }
-    let base = input.x * 9u;
-    // Word y: a seed index (below 2^31) for a new slot. Otherwise bit 30
-    // asks to undo the last merge (the CPU rejected it) and the low 30 bits
-    // are a hard history cap (0x3fffffff: none). GPU state is authoritative:
-    // an existing slot is never re-seeded from the CPU.
+    let base = input.x * FACE_RECORDS;
+    // Word y: a seed index (below NO_SEED) for a new slot. Otherwise ROLLBACK
+    // asks to undo the last merge (the CPU rejected it) and INPUT_CAP holds a
+    // hard history cap (all set: none). GPU state is authoritative: an
+    // existing slot is never re-seeded from the CPU.
     let cp = input.x * 3u;
-    if input.y < 0x80000000u {
-        for (var word = 0u; word < 9u; word += 1u) {
-            state[base + word] = seeds[input.y * 9u + word];
+    if input.y < NO_SEED {
+        for (var word = 0u; word < FACE_RECORDS; word += 1u) {
+            state[base + word] = seeds[input.y * FACE_RECORDS + word];
         }
     } else {
-        if (input.y & 0x40000000u) != 0u {
+        if (input.y & ROLLBACK) != 0u {
             let saved = checkpoint[cp + 2u];
-            state[base] = checkpoint[cp];
-            state[base + 2u] = checkpoint[cp + 1u];
-            state[base + 1u].x = saved.x;
-            state[base + 1u].y = saved.y;
-            state[base + 3u].x = saved.z;
+            state[base + FACE_MEAN] = checkpoint[cp];
+            state[base + FACE_MOMENT] = checkpoint[cp + 1u];
+            state[base + FACE_SAMPLES].x = saved.x;
+            state[base + FACE_SAMPLES].y = saved.y;
+            state[base + FACE_SHOWN_COPY].x = saved.z;
         }
-        state[base + 1u].y = min(state[base + 1u].y, input.y & 0x3fffffffu);
+        state[base + FACE_SAMPLES].y = min(state[base + FACE_SAMPLES].y, input.y & INPUT_CAP);
     }
     // Word z: the source-change cap (none: 0xffffffff). Retention from
     // edits and streaming is applied by `apply_events`, to every face.
-    state[base + 1u].y = min(state[base + 1u].y, input.z);
+    state[base + FACE_SAMPLES].y = min(state[base + FACE_SAMPLES].y, input.z);
     mirror_count(input.x);
     if input.w != 0xffffffffu {
         begin_trace(base, input.w);
         // A CPU job owns the face for its in-flight window: no GPU pick.
-        let index = input.x * 3u + 1u;
-        slot_meta[index].y = (slot_meta[index].y & 0xfu) | (settings.batch.y << 4u);
+        let index = input.x * SLOT_RECORDS + SLOT_SCHEDULE;
+        slot_meta[index].y = (slot_meta[index].y & SCHEDULE_FLAGS) | (settings.batch.y << CPU_BATCH_SHIFT);
         slot_keys[input.x] = 0xffffffffu;
     }
 }
 
 // Selection reads a slot's count from its ranking record, never the state.
 fn mirror_count(slot: u32) {
-    let index = slot * 3u + 2u;
-    slot_meta[index].w = (slot_meta[index].w & 0xe0000000u) | (state[slot * 9u + 1u].y & 0x1fffffffu);
+    let index = slot * SLOT_RECORDS + SLOT_RANK;
+    slot_meta[index].w = (slot_meta[index].w & ~RANK_COUNT)
+        | (state[slot * FACE_RECORDS + FACE_SAMPLES].y & RANK_COUNT);
 }
 
 // A face about to be traced: its task takes the current GPU sequence.
 fn begin_trace(base: u32, task: u32) {
-    tasks[task * 2u + 1u].x = state[base + 1u].z;
+    tasks[task * 2u + 1u].x = state[base + FACE_SAMPLES].z;
 }
 
 @compute @workgroup_size(64)
@@ -137,20 +142,21 @@ fn accumulate(@builtin(global_invocation_id) id: vec3<u32>) {
     let control = settings.counts;
     let i = id.x;
     if i >= control.x || inputs[i].x == 0xffffffffu { return; }
-    let base = inputs[i].x * 9u;
-    let result = i * 6u;
+    let base = inputs[i].x * FACE_RECORDS;
+    let result = i * RESULT_RECORDS;
     let cp = inputs[i].x * 3u;
-    checkpoint[cp] = state[base];
-    checkpoint[cp + 1u] = state[base + 2u];
-    checkpoint[cp + 2u] = vec4(state[base + 1u].x, state[base + 1u].y & 0x7fffffffu, state[base + 3u].x, 0u);
+    checkpoint[cp] = state[base + FACE_MEAN];
+    checkpoint[cp + 1u] = state[base + FACE_MOMENT];
+    checkpoint[cp + 2u] = vec4(state[base + FACE_SAMPLES].x, state[base + FACE_SAMPLES].y & SAMPLE_COUNT,
+        state[base + FACE_SHOWN_COPY].x, 0u);
     // Samples that reached unloaded space carry no information and were not
     // averaged; only the known count advances history.
-    let fresh_count = u32(bitcast<f32>(output[result + 1u].y));
+    let fresh_count = u32(bitcast<f32>(output[result + FACE_SAMPLES].y));
     // Retention marked by `mark_changed`: the predicted change accumulated
     // since this face was last traced. Consumed whether or not it binds, but
     // only by a batch with known paths: an all-unknown batch defers it
     // (`mark_changed` flags the face again on its next trace).
-    let meta_index = inputs[i].x * 3u + 1u;
+    let meta_index = inputs[i].x * SLOT_RECORDS + SLOT_SCHEDULE;
     let pending = bitcast<f32>(slot_meta[meta_index].x);
     if fresh_count > 0u { slot_meta[meta_index].x = 0u; }
     // Physical retention: keep H = c * sigma^2 / D^2 samples, the MSE optimum
@@ -159,16 +165,15 @@ fn accumulate(@builtin(global_invocation_id) id: vec3<u32>) {
     // change has no retained noise to go on, so it uses the fresh batch's.
     // Lit faces never trust the fresh batch: right after an edit it still reads
     // neighbours' stale cached light. Measuring costs no extra rays.
-    var previous_count = state[base + 1u].y & 0x7fffffffu;
-    let physical = bitcast<f32>(settings.display.w);
-    let change = select(0.0, pending, (state[base + 1u].y & 0x80000000u) != 0u);
+    var previous_count = state[base + FACE_SAMPLES].y & SAMPLE_COUNT;
+    let physical = settings.retention.z;
+    let change = select(0.0, pending, (state[base + FACE_SAMPLES].y & CHANGED) != 0u);
     if physical > 0.0 && fresh_count > 0u && change > 0.0 {
-        let w = vec3(0.2126, 0.7152, 0.0722);
-        let old_mean = bitcast<vec4<f32>>(state[base]).rgb;
-        let old_variance = max(bitcast<vec4<f32>>(state[base + 2u]).rgb - old_mean * old_mean, vec3(0.0));
-        let fresh_mean = bitcast<vec4<f32>>(output[result]).rgb;
-        let fresh_variance = max(bitcast<vec4<f32>>(output[result + 2u]).rgb - fresh_mean * fresh_mean, vec3(0.0));
-        let variance = select(dot(w, old_variance), dot(w, fresh_variance), dot(w, old_mean) < 0.05 * change);
+        let old_mean = bitcast<vec4<f32>>(state[base + FACE_MEAN]).rgb;
+        let old_variance = max(bitcast<vec4<f32>>(state[base + FACE_MOMENT]).rgb - old_mean * old_mean, vec3(0.0));
+        let fresh_mean = bitcast<vec4<f32>>(output[result + FACE_MEAN]).rgb;
+        let fresh_variance = max(bitcast<vec4<f32>>(output[result + FACE_MOMENT]).rgb - fresh_mean * fresh_mean, vec3(0.0));
+        let variance = select(dot(LUMINANCE, old_variance), dot(LUMINANCE, fresh_variance), dot(LUMINANCE, old_mean) < 0.05 * change);
         let keep = physical * variance / (change * change);
         previous_count = min(previous_count, u32(min(keep, 65536.0)));
         // The change is consumed now: a rollback of this merge restores the
@@ -177,44 +182,45 @@ fn accumulate(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     let count = min(previous_count + fresh_count, control.w);
     // Recency k >= 1 weights sample i of n by (i/n)^(k-1); k = 1 is the mean.
-    let recency = bitcast<f32>(settings.display.z);
+    let recency = settings.retention.y;
     let alpha = select(0.0, min(recency * f32(fresh_count) / f32(max(count, 1u)), 1.0), fresh_count > 0u);
-    let mean = bitcast<vec4<f32>>(output[result]);
-    let second = bitcast<vec4<f32>>(output[result + 2u]);
-    let previous_mean = bitcast<vec4<f32>>(state[base]);
-    let previous_second = bitcast<vec4<f32>>(state[base + 2u]);
-    state[base] = bitcast<vec4<u32>>(previous_mean + (mean - previous_mean) * alpha);
-    state[base + 2u] = bitcast<vec4<u32>>(previous_second + (second - previous_second) * alpha);
-    state[base + 1u].y = count;
-    state[base + 1u].z += control.y;
-    state[base + 4u] = output[result + 4u];
-    state[base + 5u] = output[result + 5u];
-    let radiance = bitcast<vec4<f32>>(state[base]).rgb;
-    let moment = bitcast<vec4<f32>>(state[base + 2u]).rgb;
+    let mean = bitcast<vec4<f32>>(output[result + FACE_MEAN]);
+    let second = bitcast<vec4<f32>>(output[result + FACE_MOMENT]);
+    let previous_mean = bitcast<vec4<f32>>(state[base + FACE_MEAN]);
+    let previous_second = bitcast<vec4<f32>>(state[base + FACE_MOMENT]);
+    state[base + FACE_MEAN] = bitcast<vec4<u32>>(previous_mean + (mean - previous_mean) * alpha);
+    state[base + FACE_MOMENT] = bitcast<vec4<u32>>(previous_second + (second - previous_second) * alpha);
+    state[base + FACE_SAMPLES].y = count;
+    state[base + FACE_SAMPLES].z += control.y;
+    state[base + FACE_DIRECT] = output[result + FACE_DIRECT];
+    state[base + FACE_CUSTOM_DIRECT] = output[result + FACE_CUSTOM_DIRECT];
+    let radiance = bitcast<vec4<f32>>(state[base + FACE_MEAN]).rgb;
+    let moment = bitcast<vec4<f32>>(state[base + FACE_MOMENT]).rgb;
     let error = sqrt(max(moment - radiance * radiance, vec3(0.0)) / max(f32(count), 1.0));
     let uncertainty = select(min(8.0, max3(error / (vec3(0.02) + abs(radiance)))), 1.0, count < 2u);
     let noise = select(min(8.0, max3(error / (vec3(0.002) + abs(radiance)))), 1.0, count < 2u);
-    let elapsed = select(1.0 / 60.0, f32(control.z - state[base + 7u].y) * 0.001, state[base + 7u].z != 0u);
-    let time_alpha = 1.0 - exp(-elapsed / bitcast<f32>(settings.options.x));
+    let elapsed = select(1.0 / 60.0, f32(control.z - state[base + FACE_STAMPS].y) * 0.001,
+        state[base + FACE_STAMPS].z != 0u);
+    let time_alpha = 1.0 - exp(-elapsed / settings.retention.x);
     let evidence = f32(count) / (f32(count) + 32.0);
     let blend = min(time_alpha, evidence / (1.0 + 16.0 * noise * noise));
-    let previous = bitcast<vec4<f32>>(state[base + 6u]);
+    let previous = bitcast<vec4<f32>>(state[base + FACE_SHOWN]);
     let old_weight = (1.0 - blend) / (0.25 + max3(previous.rgb));
     let new_weight = blend / (0.25 + max3(radiance));
     let alpha_display = min(blend, new_weight / max(old_weight + new_weight, 0.0000001));
     let confidence = clamp(f32(count) / (f32(count) + 8.0) / (1.0 + uncertainty), 0.125, 1.0);
-    state[base + 6u] = bitcast<vec4<u32>>(vec4(
+    state[base + FACE_SHOWN] = bitcast<vec4<u32>>(vec4(
         mix(previous.rgb, radiance, alpha_display),
         mix(previous.a, confidence, blend),
     ));
-    state[base + 7u].y = control.z;
-    // Nonzero: the temporal clock (7.y) is valid.
-    state[base + 7u].z = 0xffffffffu;
+    state[base + FACE_STAMPS].y = control.z;
+    // Nonzero: the temporal clock (FACE_STAMPS.y) is valid.
+    state[base + FACE_STAMPS].z = 0xffffffffu;
     // Spare result words carry the resolved presentation and its measurement
     // time without enlarging the snapshot.
-    state[base + 1u].w = state[base + 6u].x;
-    state[base + 3u] = vec4(state[base + 3u].x, state[base + 6u].yzw);
-    for (var word = 0u; word < 6u; word += 1u) {
+    state[base + FACE_SAMPLES].w = state[base + FACE_SHOWN].x;
+    state[base + FACE_SHOWN_COPY] = vec4(state[base + FACE_SHOWN_COPY].x, state[base + FACE_SHOWN].yzw);
+    for (var word = 0u; word < RESULT_RECORDS; word += 1u) {
         output[result + word] = state[base + word];
     }
     // A GPU pick's result is not read back: its CPU mirror is now stale.
@@ -223,11 +229,12 @@ fn accumulate(@builtin(global_invocation_id) id: vec3<u32>) {
     record_stability(inputs[i].x, previous_mean, i >= settings.batch.x);
     // Readback-only flag: the resident count stays untouched. Slim CPU
     // receivers need the GPU verdict, not a duplicate of all its moments.
-    output[result + 1u].y |= settled_flag(inputs[i].x);
+    output[result + FACE_SAMPLES].y |= settled_flag(inputs[i].x);
 }
 
 fn settled_flag(slot: u32) -> u32 {
-    return select(0u, 0x80000000u, (slot_meta[slot * 3u + 1u].y & 15u) == 12u);
+    let schedule = slot_meta[slot * SLOT_RECORDS + SLOT_SCHEDULE].y;
+    return select(0u, SETTLED, (schedule & SCHEDULE_FLAGS) == (FRESH | STABLE_LIMIT));
 }
 
 // Per-face stability after a merge (scheduling.rs record_face_batch): stable
@@ -235,37 +242,37 @@ fn settled_flag(slot: u32) -> u32 {
 // display has settled on its mean, it has its required samples, and both its
 // relative error and its drift in this batch are small. Then fresh.
 fn record_stability(slot: u32, before: vec4<f32>, picked: bool) {
-    let base = slot * 9u;
-    let index = slot * 3u + 1u;
+    let base = slot * FACE_RECORDS;
+    let index = slot * SLOT_RECORDS + SLOT_SCHEDULE;
     let schedule = slot_meta[index];
-    let same_revision = (schedule.y & 8u) != 0u && schedule.w == settings.schedule.x;
-    let count = state[base + 1u].y & 0x7fffffffu;
-    let after = bitcast<vec4<f32>>(state[base]);
+    let same_revision = (schedule.y & FRESH) != 0u && schedule.w == settings.schedule.x;
+    let count = state[base + FACE_SAMPLES].y & SAMPLE_COUNT;
+    let after = bitcast<vec4<f32>>(state[base + FACE_MEAN]);
     let tolerance = bitcast<f32>(settings.schedule.y);
     let drift = max3(abs(before.xyz - after.xyz) / (vec3(0.002) + max(abs(before.xyz), abs(after.xyz))));
-    let display = bitcast<vec4<f32>>(state[base + 6u]).rgb;
+    let display = bitcast<vec4<f32>>(state[base + FACE_SHOWN]).rgb;
     let settled = max3(abs(display - after.xyz)) <= 0.001 + max3(after.xyz) * tolerance * 0.5;
     let stable = select(
         0u,
-        min((schedule.y & 7u) + 1u, 4u),
+        min((schedule.y & STABLE_BATCHES) + 1u, STABLE_LIMIT),
         same_revision && settled && count >= required_samples(after.xyz)
             && refinement_error(base, count) <= tolerance && drift <= tolerance * 0.5,
     );
-    slot_meta[index].y = (schedule.y & 0xfffffff0u) | 8u | stable;
+    slot_meta[index].y = (schedule.y & ~SCHEDULE_FLAGS) | FRESH | stable;
     slot_meta[index].w = settings.schedule.x;
-    slot_meta[slot * 3u + 2u] = vec4(
+    slot_meta[slot * SLOT_RECORDS + SLOT_RANK] = vec4(
         bitcast<u32>(sample_noise(base)),
         settings.counts.z,
         bitcast<u32>(max3(after.xyz)),
-        0x80000000u | count | select(slot_meta[slot * 3u + 2u].w & MIRROR_STALE, MIRROR_STALE, picked),
+        MEASURED | count | select(slot_meta[slot * SLOT_RECORDS + SLOT_RANK].w & MIRROR_STALE, MIRROR_STALE, picked),
     );
 }
 
 // Worst per-channel relative standard deviation of one sample (RGB, 0.002
 // floor): refinement_error is this over sqrt(count), at most 8.
 fn sample_noise(base: u32) -> f32 {
-    let mean = bitcast<vec4<f32>>(state[base]).rgb;
-    let second = bitcast<vec4<f32>>(state[base + 2u]).rgb;
+    let mean = bitcast<vec4<f32>>(state[base + FACE_MEAN]).rgb;
+    let second = bitcast<vec4<f32>>(state[base + FACE_MOMENT]).rgb;
     return max3(sqrt(max(second - mean * mean, vec3(0.0))) / (vec3(0.002) + abs(mean)));
 }
 
@@ -278,8 +285,8 @@ fn required_samples(mean: vec3<f32>) -> u32 {
 // (RGB), with a 0.002 energy floor, at most 8.
 fn refinement_error(base: u32, count: u32) -> f32 {
     if count < 2u { return 1.0; }
-    let mean = bitcast<vec4<f32>>(state[base]).rgb;
-    let second = bitcast<vec4<f32>>(state[base + 2u]).rgb;
+    let mean = bitcast<vec4<f32>>(state[base + FACE_MEAN]).rgb;
+    let second = bitcast<vec4<f32>>(state[base + FACE_MOMENT]).rgb;
     return min(max3(sqrt(max(second - mean * mean, vec3(0.0)) / f32(count)) / (vec3(0.002) + abs(mean))), 8.0);
 }
 
@@ -295,13 +302,13 @@ fn max3(value: vec3<f32>) -> f32 { return max(value.x, max(value.y, value.z)); }
 @compute @workgroup_size(64)
 fn apply_events(@builtin(global_invocation_id) id: vec3<u32>) {
     let slot = id.x;
-    if slot >= settings.limits.z { return; }
-    let identity = slot_meta[slot * 3u];
-    if (identity.w & 8u) == 0u { return; }
+    if slot >= settings.records.z { return; }
+    let identity = slot_meta[slot * SLOT_RECORDS + SLOT_IDENTITY];
+    if (identity.w & LIVE) == 0u { return; }
     let p = bitcast<vec3<i32>>(identity.xyz);
-    let reach = settings.limits.w;
-    let event_count = settings.limits.y;
-    let resolved = resolve_retention(p, event_count, reach, bitcast<f32>(settings.display.w) > 0.0, settings.edits.z, settings.edits.w);
+    let reach = settings.records.w;
+    let event_count = settings.records.y;
+    let resolved = resolve_retention(p, event_count, reach, settings.retention.z > 0.0, settings.edits.z, settings.edits.w);
     let limit = resolved.limit;
     let measured = resolved.measured;
     let change = resolved.change;
@@ -309,49 +316,40 @@ fn apply_events(@builtin(global_invocation_id) id: vec3<u32>) {
     let woken = resolved.woken;
     var urgent = resolved.urgent;
     if limit != NO_LIMIT {
-        let base = slot * 9u;
-        state[base + 1u].y = min(state[base + 1u].y, limit);
+        let base = slot * FACE_RECORDS;
+        state[base + FACE_SAMPLES].y = min(state[base + FACE_SAMPLES].y, limit);
         mirror_count(slot);
         // A later rollback restores the pre-merge statistics: cap them too.
         checkpoint[slot * 3u + 2u].y = min(checkpoint[slot * 3u + 2u].y, limit);
     }
     if measured && change > 0.0 {
-        let index = slot * 3u + 1u;
+        let index = slot * SLOT_RECORDS + SLOT_SCHEDULE;
         slot_meta[index].x = bitcast<u32>(bitcast<f32>(slot_meta[index].x) + change);
     }
     if urgent_if_binding {
-        let pending = bitcast<f32>(slot_meta[slot * 3u + 1u].x);
+        let pending = bitcast<f32>(slot_meta[slot * SLOT_RECORDS + SLOT_SCHEDULE].x);
         urgent = urgent || !measured || (pending > 0.0 && binds(slot, pending));
     }
     if woken || urgent {
-        slot_meta[slot * 3u + 1u].y &= 0xfffffff0u;
+        slot_meta[slot * SLOT_RECORDS + SLOT_SCHEDULE].y &= ~SCHEDULE_FLAGS;
     }
     if urgent {
-        slot_meta[slot * 3u + 2u].w |= URGENT;
+        slot_meta[slot * SLOT_RECORDS + SLOT_RANK].w |= URGENT;
     }
 }
 
 // Measured retention: does a change of this size cut the face's history
 // (c sigma^2 / D^2 below its count), or was the face dark relative to it?
 fn binds(slot: u32, change: f32) -> bool {
-    let base = slot * 9u;
-    let w = vec3(0.2126, 0.7152, 0.0722);
-    let mean = bitcast<vec4<f32>>(state[base]).rgb;
-    let variance = max(bitcast<vec4<f32>>(state[base + 2u]).rgb - mean * mean, vec3(0.0));
-    let lit = dot(w, mean) >= 0.05 * change;
-    let keep = bitcast<f32>(settings.display.w) * dot(w, variance) / max(change * change, 1e-30);
-    return !lit || keep < f32(state[base + 1u].y & 0x7fffffffu);
+    let base = slot * FACE_RECORDS;
+    let mean = bitcast<vec4<f32>>(state[base + FACE_MEAN]).rgb;
+    let variance = max(bitcast<vec4<f32>>(state[base + FACE_MOMENT]).rgb - mean * mean, vec3(0.0));
+    let lit = dot(LUMINANCE, mean) >= 0.05 * change;
+    let keep = settings.retention.z * dot(LUMINANCE, variance) / max(change * change, 1e-30);
+    return !lit || keep < f32(state[base + FACE_SAMPLES].y & SAMPLE_COUNT);
 }
 
-fn pcg(value: u32) -> u32 {
-    let mixed = value * 747796405u + 2891336453u;
-    let word = ((mixed >> ((mixed >> 28u) + 4u)) ^ mixed) * 277803737u;
-    return (word >> 22u) ^ word;
-}
-
-fn hash_voxel(voxel: vec3<i32>) -> u32 {
-    return pcg(pcg(pcg(bitcast<u32>(voxel.x)) ^ bitcast<u32>(voxel.y)) ^ bitcast<u32>(voxel.z));
-}
+// #include voxel_common.wgsl
 
 // The face index (voxel_trace.wgsl cached_energy): a face's slot or none.
 fn face_slot(voxel: vec3<i32>, face: u32) -> u32 {
@@ -360,8 +358,8 @@ fn face_slot(voxel: vec3<i32>, face: u32) -> u32 {
     for (var attempt = 0u; attempt < header.y; attempt += 1u) {
         let entry = face_index[probe + 1u];
         if entry.w == 0xffffffffu { return NO_LIMIT; }
-        if all(bitcast<vec3<i32>>(entry.xyz) == voxel) && (entry.w >> 29u) == face {
-            return entry.w & 0x1fffffffu;
+        if all(bitcast<vec3<i32>>(entry.xyz) == voxel) && (entry.w >> INDEX_FACE_SHIFT) == face {
+            return entry.w & INDEX_SLOT;
         }
         probe = (probe + 1u) & header.x;
     }
@@ -386,19 +384,19 @@ fn measure_edits(@builtin(global_invocation_id) id: vec3<u32>) {
     let local = t - a.y;
     let offset = vec3(local % size.x, (local / size.x) % size.y, local / (size.x * size.y));
     let p = bitcast<vec3<i32>>(measures[e * 3u + 1u].xyz) + vec3<i32>(offset);
-    let w = vec3(0.2126, 0.7152, 0.0722);
     var brightest = 0.0;
     var observed = false;
     for (var face = 0u; face < 6u; face += 1u) {
         let slot = face_slot(p, face);
         if slot == NO_LIMIT { continue; }
-        let identity = slot_meta[slot * 3u];
-        if (identity.w & 8u) == 0u { continue; }
-        let base = slot * 9u;
-        if (state[base + 1u].y & 0x7fffffffu) == 0u { continue; }
+        let identity = slot_meta[slot * SLOT_RECORDS + SLOT_IDENTITY];
+        if (identity.w & LIVE) == 0u { continue; }
+        let base = slot * FACE_RECORDS;
+        if (state[base + FACE_SAMPLES].y & SAMPLE_COUNT) == 0u { continue; }
         observed = true;
-        let incident = dot(w, bitcast<vec4<f32>>(state[base]).rgb) + dot(w, bitcast<vec4<f32>>(state[base + 4u]).rgb);
-        let light = material_light[identity.w >> 16u];
+        let incident = dot(LUMINANCE, bitcast<vec4<f32>>(state[base + FACE_MEAN]).rgb)
+            + dot(LUMINANCE, bitcast<vec4<f32>>(state[base + FACE_DIRECT]).rgb);
+        let light = material_light[identity.w >> MATERIAL_SHIFT];
         brightest = max(brightest, light.x * incident + light.y);
     }
     if observed { atomicMax(&measure_max[e], bitcast<u32>(brightest) | 0x80000000u); }
@@ -434,12 +432,12 @@ fn mark_changed(@builtin(global_invocation_id) id: vec3<u32>) {
     let i = id.x;
     if i >= settings.counts.x || inputs[i].x == 0xffffffffu { return; }
     let slot = inputs[i].x;
-    let index = slot * 3u + 1u;
+    let index = slot * SLOT_RECORDS + SLOT_SCHEDULE;
     let pending = bitcast<f32>(slot_meta[index].x);
     if pending <= 0.0 { return; }
-    let base = slot * 9u;
+    let base = slot * FACE_RECORDS;
     if binds(slot, pending) {
-        state[base + 1u].y |= 0x80000000u;
+        state[base + FACE_SAMPLES].y |= CHANGED;
     } else {
         slot_meta[index].x = 0u;
     }
@@ -457,8 +455,6 @@ const BOOTSTRAP: u32 = 8u;
 // binds the face's history, or the face was dark relative to it).
 const CLASSES: u32 = 4u;
 const NO_CLASS: u32 = 4u;
-const URGENT: u32 = 0x40000000u;
-const MIRROR_STALE: u32 = 0x20000000u;
 const SEL_THRESHOLD: u32 = 1024u;
 const SEL_REMAINDER: u32 = 1028u;
 const SEL_TIES: u32 = 1032u;
@@ -473,21 +469,21 @@ fn page_of(p: vec3<i32>) -> vec3<i32> {
 
 fn candidate(slot: u32) -> Candidate {
     let none = Candidate(NO_CLASS, 0u);
-    let identity = slot_meta[slot * 3u];
-    if (identity.w & 8u) == 0u { return none; }
-    let schedule = slot_meta[slot * 3u + 1u];
+    let identity = slot_meta[slot * SLOT_RECORDS + SLOT_IDENTITY];
+    if (identity.w & LIVE) == 0u { return none; }
+    let schedule = slot_meta[slot * SLOT_RECORDS + SLOT_SCHEDULE];
     // A CPU job's face stays the CPU's for its readback window (at most
     // three batches in flight), so its merge is never raced by a pick.
-    let last_cpu = schedule.y >> 4u;
-    if last_cpu != 0u && ((settings.batch.y - last_cpu) & 0x0fffffffu) < 4u { return none; }
-    let rank = slot_meta[slot * 3u + 2u];
-    let count = rank.w & 0x1fffffffu;
-    let fresh = (schedule.y & 8u) != 0u && schedule.w == settings.schedule.x;
+    let last_cpu = schedule.y >> CPU_BATCH_SHIFT;
+    if last_cpu != 0u && ((settings.batch.y - last_cpu) & BATCH_ID) < 4u { return none; }
+    let rank = slot_meta[slot * SLOT_RECORDS + SLOT_RANK];
+    let count = rank.w & RANK_COUNT;
+    let fresh = (schedule.y & FRESH) != 0u && schedule.w == settings.schedule.x;
     let since = settings.counts.z - rank.y;
-    let age_ms = select(select(since, 0u, since > 0x7fffffffu), 0x7fffffffu, rank.w < 0x80000000u);
+    let age_ms = select(select(since, 0u, since > 0x7fffffffu), 0x7fffffffu, (rank.w & MEASURED) == 0u);
     let required = select(settings.schedule.z, max(settings.schedule.z, 256u), bitcast<f32>(rank.z) < 0.02);
-    let due = !fresh || count < required || (schedule.y & 7u) < 4u || age_ms >= settings.schedule.w
-        || (rank.w & URGENT) != 0u;
+    let due = !fresh || count < required || (schedule.y & STABLE_BATCHES) < STABLE_LIMIT
+        || age_ms >= settings.schedule.w || (rank.w & URGENT) != 0u;
     if !due { return none; }
     let p = bitcast<vec3<i32>>(identity.xyz);
     let focus = bitcast<vec3<i32>>(settings.focus.xyz);
@@ -530,8 +526,8 @@ fn select_classify(
     if slot < settings.batch.w {
         let c = candidate(slot);
         slot_keys[slot] = select(0xffffffffu, (c.group << 8u) | c.bucket, c.group != NO_CLASS);
-        stale = (slot_meta[slot * 3u + 2u].w & MIRROR_STALE) != 0u
-            && (slot_meta[slot * 3u].w & 8u) != 0u;
+        stale = (slot_meta[slot * SLOT_RECORDS + SLOT_RANK].w & MIRROR_STALE) != 0u
+            && (slot_meta[slot * SLOT_RECORDS + SLOT_IDENTITY].w & LIVE) != 0u;
         if stale { mirror_index = atomicAdd(&group_mirrors, 1u); }
     }
     workgroupBarrier();
@@ -543,14 +539,14 @@ fn select_classify(
     let record = group_mirror_base + mirror_index;
     if !stale || record >= settings.mirror.x { return; }
     // Emitted: the mirror is current once the CPU merges this record.
-    slot_meta[slot * 3u + 2u].w &= ~MIRROR_STALE;
-    let base = slot * 9u;
-    let out = record * 7u;
-    mirror_out[out] = vec4(slot, state[base + 7u].x, slot_meta[slot * 3u + 1u].z, 0u);
-    for (var word = 0u; word < 6u; word += 1u) {
+    slot_meta[slot * SLOT_RECORDS + SLOT_RANK].w &= ~MIRROR_STALE;
+    let base = slot * FACE_RECORDS;
+    let out = record * (1u + RESULT_RECORDS);
+    mirror_out[out] = vec4(slot, state[base + FACE_STAMPS].x, slot_meta[slot * SLOT_RECORDS + SLOT_SCHEDULE].z, 0u);
+    for (var word = 0u; word < RESULT_RECORDS; word += 1u) {
         mirror_out[out + 1u + word] = state[base + word];
     }
-    mirror_out[out + 2u].y |= settled_flag(slot);
+    mirror_out[out + 1u + FACE_SAMPLES].y |= settled_flag(slot);
 }
 
 // Histograms of all keys build in workgroup memory, then only touched bins
@@ -564,7 +560,7 @@ fn select_histogram(
 ) {
     for (var b = local; b < 1024u; b += 256u) { atomicStore(&local_histogram[b], 0u); }
     workgroupBarrier();
-    if id.x < settings.limits.z {
+    if id.x < settings.records.z {
         let key = slot_keys[id.x];
         if key != 0xffffffffu { atomicAdd(&local_histogram[min(key >> 8u, 3u) * 256u + (key & 255u)], 1u); }
     }
@@ -653,7 +649,7 @@ fn select_emit(
     workgroupBarrier();
     let slot = id.x;
     var key = 0xffffffffu;
-    if slot < settings.limits.z { key = slot_keys[slot]; }
+    if slot < settings.records.z { key = slot_keys[slot]; }
     let group = min(key >> 8u, 3u);
     let bucket = key & 255u;
     let threshold = atomicLoad(&selection[SEL_THRESHOLD + group]);
@@ -681,15 +677,16 @@ fn select_emit(
     if !accept || pick >= settings.focus.w { return; }
     // Re-ranked when its quarter comes round; until then not picked again.
     slot_keys[slot] = 0xffffffffu;
-    let identity = slot_meta[slot * 3u];
+    let identity = slot_meta[slot * SLOT_RECORDS + SLOT_IDENTITY];
     // A stale key of a retired slot: a hole in the pick list (skipped).
-    if (identity.w & 8u) == 0u { return; }
+    if (identity.w & LIVE) == 0u { return; }
     let task = settings.batch.x + pick;
-    let base = slot * 9u;
-    tasks[task * 2u] = vec4(identity.xyz, identity.w & 7u);
+    let base = slot * FACE_RECORDS;
+    tasks[task * 2u] = vec4(identity.xyz, identity.w & IDENTITY_FACE);
     begin_trace(base, task);
     // Read back: the slot's revision tag (stale picks are undone by the
     // probe's next CPU job) and, once `accumulate` replaces it, the merged
     // count. No pass reads y or z of a pick record.
-    inputs[task] = vec4(slot, slot_meta[slot * 3u + 1u].z, state[base + 1u].y & 0x3fffffffu, state[base + 7u].x);
+    inputs[task] = vec4(slot, slot_meta[slot * SLOT_RECORDS + SLOT_SCHEDULE].z,
+        state[base + FACE_SAMPLES].y & READBACK_COUNT, state[base + FACE_STAMPS].x);
 }

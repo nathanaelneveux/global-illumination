@@ -26,7 +26,7 @@ impl GpuTracer {
         let previous_mask = self.packed.directory.len();
         let delta = self.packed.update(scene);
         #[cfg(test)]
-        let delta = if self.full_geometry_uploads_for_benchmark {
+        let delta = if self.reference_full_geometry_uploads {
             self.packed.rebuild_directory();
             super::super::gpu_scene::SceneDelta {
                 directory_rebuilt: true,

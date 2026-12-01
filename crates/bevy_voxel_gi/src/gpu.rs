@@ -25,28 +25,71 @@ use super::world::{TransportScene, VoxelGiMaterials};
 
 /// The world-space consumer with the shared transport and traversal included.
 static SHADER: std::sync::LazyLock<String> =
-    std::sync::LazyLock::new(|| include_paths(include_str!("../shaders/voxel_trace.wgsl")));
+    std::sync::LazyLock::new(|| compose(include_str!("../shaders/voxel_trace.wgsl")));
 
-/// Compose a transport consumer without duplicating the lighting estimator.
-pub(crate) fn include_paths(source: &str) -> String {
-    const MARKER: &str = "// #include voxel_path.wgsl\n";
-    assert_eq!(
-        source.matches(MARKER).count(),
-        1,
-        "shader needs one path include"
-    );
-    include_traversal(&source.replacen(MARKER, include_str!("../shaders/voxel_path.wgsl"), 1))
-}
+/// The fragments a shader can include with a `// #include <name>` line.
+const FRAGMENTS: [(&str, &str); 9] = [
+    (
+        "voxel_common.wgsl",
+        include_str!("../shaders/voxel_common.wgsl"),
+    ),
+    (
+        "voxel_face_record.wgsl",
+        include_str!("../shaders/voxel_face_record.wgsl"),
+    ),
+    (
+        "voxel_path.wgsl",
+        include_str!("../shaders/voxel_path.wgsl"),
+    ),
+    (
+        "voxel_traversal.wgsl",
+        include_str!("../shaders/voxel_traversal.wgsl"),
+    ),
+    (
+        "voxel_retention.wgsl",
+        include_str!("../shaders/voxel_retention.wgsl"),
+    ),
+    (
+        "voxel_view_trace.wgsl",
+        include_str!("../shaders/voxel_view_trace.wgsl"),
+    ),
+    (
+        "voxel_view_cache.wgsl",
+        include_str!("../shaders/voxel_view_cache.wgsl"),
+    ),
+    (
+        "voxel_view_discovery.wgsl",
+        include_str!("../shaders/voxel_view_discovery.wgsl"),
+    ),
+    (
+        "voxel_view_pixels.wgsl",
+        include_str!("../shaders/voxel_view_pixels.wgsl"),
+    ),
+];
 
-/// Insert the shared traversal (`voxel_traversal.wgsl`) at its include marker,
-/// for a material shader that reads `VoxelGiMaterialData`'s geometry.
-pub fn include_traversal(source: &str) -> String {
-    const MARKER: &str = "// #include voxel_traversal.wgsl\n";
-    assert!(
-        source.contains(MARKER),
-        "shader lacks the traversal include marker"
-    );
-    source.replacen(MARKER, include_str!("../shaders/voxel_traversal.wgsl"), 1)
+/// `source` with each `// #include <name>` line replaced by that fragment,
+/// whose own includes expand in turn. An unknown name, or a fragment included
+/// twice, panics with its name.
+pub(crate) fn compose(source: &str) -> String {
+    fn expand(source: &str, included: &mut Vec<&'static str>, out: &mut String) {
+        for line in source.split_inclusive('\n') {
+            let Some(name) = line.strip_prefix("// #include ") else {
+                out.push_str(line);
+                continue;
+            };
+            let name = name.trim_end();
+            let &(name, fragment) = FRAGMENTS
+                .iter()
+                .find(|(known, _)| *known == name)
+                .unwrap_or_else(|| panic!("unknown shader include {name}"));
+            assert!(!included.contains(&name), "{name} is included twice");
+            included.push(name);
+            expand(fragment, included, out);
+        }
+    }
+    let mut out = String::with_capacity(source.len());
+    expand(source, &mut Vec::new(), &mut out);
+    out
 }
 
 /// Runs `build` inside validation and internal error scopes and returns the
@@ -68,16 +111,28 @@ pub(crate) fn scoped<T>(device: &RenderDevice, build: impl FnOnce() -> T) -> Res
     }
 }
 
-fn include_retention(source: &str) -> String {
-    source.replace(
-        "// #include voxel_retention.wgsl\n",
-        include_str!("../shaders/voxel_retention.wgsl"),
-    )
-}
-const RESULT_BYTES: usize = 96;
+const RESULT_BYTES: usize = face_record::RESULT_RECORDS as usize * 16;
 const TASK_BYTES: usize = 32;
 
+/// Timestamp query pairs (begin, end) of a batch's compute passes, in
+/// dispatch order. Without the world cache's passes, a batch times only its
+/// rays, in `SYNC_RAYS_TIMING`.
+const PREPARE_TIMING: u32 = 0;
+const RAYS_TIMING: u32 = 1;
+const ACCUMULATE_TIMING: u32 = 2;
+const SELECTION_TIMING: u32 = 3;
+const SYNC_RAYS_TIMING: u32 = 0;
+
+fn pass_timestamps(query_set: &wgpu::QuerySet, pair: u32) -> wgpu::ComputePassTimestampWrites<'_> {
+    wgpu::ComputePassTimestampWrites {
+        query_set,
+        beginning_of_pass_write_index: Some(pair * 2),
+        end_of_pass_write_index: Some(pair * 2 + 1),
+    }
+}
+
 mod face_index;
+mod face_record;
 mod geometry;
 mod readback;
 pub(crate) mod reflect;
@@ -275,6 +330,26 @@ impl UploadBuffer {
         Ok(true)
     }
 
+    /// `ensure`, copying the old allocation's contents into a new one.
+    fn grow_preserving(
+        &mut self,
+        device: &RenderDevice,
+        queue: &RenderQueue,
+        bytes: usize,
+    ) -> Result<bool, String> {
+        let previous = self.buffer.clone();
+        let capacity = self.capacity;
+        if !self.ensure(device, bytes)? {
+            return Ok(false);
+        }
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("Preserve GI buffer contents during growth"),
+        });
+        encoder.copy_buffer_to_buffer(&previous, 0, &self.buffer, 0, capacity);
+        queue.submit([encoder.finish()]);
+        Ok(true)
+    }
+
     /// Another handle to the same allocation, for read-only diagnostic binding.
     #[cfg(test)]
     fn shared(&self) -> Self {
@@ -319,16 +394,12 @@ pub(crate) struct GpuTracer {
     quality_pipelines: bevy::platform::collections::HashMap<(u32, bool, u32), ComputePipeline>,
     faces_per_workgroup: u32,
     adaptive_lanes: bool,
-    #[cfg(test)]
-    fixed_path_lanes: Option<u32>,
     footprint_pipeline: ComputePipeline,
     finish_footprint_pipeline: ComputePipeline,
     footprint_bindings: Option<CachedBindings<8>>,
     finish_footprint_bindings: Option<CachedBindings<3>>,
     #[cfg(test)]
-    full_geometry_uploads_for_benchmark: bool,
-    #[cfg(test)]
-    legacy_task_encoding_for_benchmark: bool,
+    reference_full_geometry_uploads: bool,
     packed: PackedScene,
     scene: Option<Arc<TransportScene>>,
     params: UploadBuffer,
@@ -495,7 +566,7 @@ impl GpuTracer {
                     .create_query_set(&wgpu::QuerySetDescriptor {
                         label: Some("GI transport timing"),
                         ty: wgpu::QueryType::Timestamp,
-                        count: 8,
+                        count: (SELECTION_TIMING + 1) * 2,
                     })
             });
         Ok(Self {
@@ -510,17 +581,12 @@ impl GpuTracer {
             faces_per_workgroup,
             // Legacy test/reference shaders keep their original fixed layout.
             adaptive_lanes: cooperative,
-            #[cfg(test)]
-            fixed_path_lanes: None,
             footprint_pipeline,
             finish_footprint_pipeline,
             footprint_bindings: None,
             finish_footprint_bindings: None,
             #[cfg(test)]
-            #[cfg(test)]
-            full_geometry_uploads_for_benchmark: false,
-            #[cfg(test)]
-            legacy_task_encoding_for_benchmark: false,
+            reference_full_geometry_uploads: false,
             packed: PackedScene::default(),
             scene: None,
             params: UploadBuffer::new(
@@ -730,9 +796,9 @@ impl GpuTracer {
                 .map(|i| {
                     let material = materials.get(i);
                     GpuMaterial {
-                        diffuse: spectrum_vec(material.diffuse),
+                        diffuse: material.diffuse.extend(0.0),
                         diffuse_extra: Vec4::ZERO,
-                        emission: spectrum_vec(material.emission),
+                        emission: material.emission.extend(0.0),
                         emission_extra: Vec4::new(0.0, material.emission.max_element(), 0.0, 0.0),
                     }
                 })
@@ -750,7 +816,7 @@ impl GpuTracer {
                 .iter()
                 .map(|light| GpuLight {
                     position_range: light.direction.normalize_or_zero().extend(-1.0),
-                    energy: spectrum_vec(light.radiance),
+                    energy: light.radiance.extend(0.0),
                     extra: Vec4::new(
                         0.0,
                         light.custom_visible.x,
@@ -760,7 +826,7 @@ impl GpuTracer {
                 })
                 .chain(sources.points.iter().map(|light| GpuLight {
                     position_range: light.position.extend(light.range),
-                    energy: spectrum_vec(light.intensity),
+                    energy: light.intensity.extend(0.0),
                     extra: Vec4::new(
                         0.0,
                         light.custom_visible.x,
@@ -795,7 +861,7 @@ impl GpuTracer {
                 .top_level
                 .maximum
                 .extend(sources.directional.len() as i32),
-            environment: spectrum_vec(sources.environment),
+            environment: sources.environment.extend(0.0),
             extra: Vec4::new(
                 f32::from(work.demand),
                 super::tracer::MAX_PATH_DISTANCE,
@@ -830,42 +896,30 @@ impl GpuTracer {
             self.last_decode_ms = 0.0;
             return Ok(None);
         }
-        #[cfg(not(test))]
         encode_tasks(&mut self.task_bytes, work);
-        #[cfg(test)]
-        if self.legacy_task_encoding_for_benchmark {
-            self.task_bytes = task_tests::legacy_task_bytes(work);
-        } else {
-            encode_tasks(&mut self.task_bytes, work);
-        }
         self.tasks.upload(device, queue, &self.task_bytes)?;
-        // Readback: the CPU's faces, then (with GPU picks) the
-        // statistics-mirror count and records. Picks themselves are not read
-        // back: the mirror catches up with them under a fixed budget.
-        let face_bytes = face_count * RESULT_BYTES;
-        let cpu_bytes = work.faces.len() * RESULT_BYTES;
-        let mirror_offset = cpu_bytes;
-        let mirror_records = if picks > 0 {
-            work.mirror_budget.max(1)
-        } else {
-            0
-        };
-        let picks_offset =
-            mirror_offset + 16 + mirror_records as usize * resident::MIRROR_RECORD_BYTES;
-        let readback_bytes = if picks > 0 {
-            picks_offset + picks as usize * 16
-        } else {
-            mirror_offset
-        };
         // Resident batches: preparation, rays, accumulation, then (with GPU
         // picks) selection in its own pass.
-        let timestamp_count = if self.resident.is_some() && face_count > 0 {
-            if picks > 0 { 8 } else { 6 }
+        let resident_timing = self.resident.is_some() && face_count > 0;
+        let timed_passes = if !resident_timing {
+            SYNC_RAYS_TIMING + 1
+        } else if picks > 0 {
+            SELECTION_TIMING + 1
         } else {
-            2
+            ACCUMULATE_TIMING + 1
         };
-        let timestamp_bytes = timestamp_count as u64 * 8;
-        self.output.ensure(device, face_bytes)?;
+        let rays_timing = if resident_timing {
+            RAYS_TIMING
+        } else {
+            SYNC_RAYS_TIMING
+        };
+        let layout = readback::ReadbackLayout::new(
+            work.faces.len(),
+            picks,
+            work.mirror_budget,
+            timed_passes,
+        );
+        self.output.ensure(device, face_count * RESULT_BYTES)?;
         let mut readback = self.readbacks.pop().unwrap_or_else(|| {
             UploadBuffer::new(
                 device,
@@ -873,7 +927,7 @@ impl GpuTracer {
                 BufferUsages::MAP_READ | BufferUsages::COPY_DST,
             )
         });
-        readback.ensure(device, readback_bytes + timestamp_bytes as usize)?;
+        readback.ensure(device, layout.timestamps.end)?;
         if prepare_resident
             && self
                 .resident
@@ -935,17 +989,10 @@ impl GpuTracer {
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("GI world-space rays"),
-                timestamp_writes: self.timestamps.as_ref().map(|query_set| {
-                    wgpu::ComputePassTimestampWrites {
-                        query_set,
-                        beginning_of_pass_write_index: Some(if timestamp_count >= 6 {
-                            2
-                        } else {
-                            0
-                        }),
-                        end_of_pass_write_index: Some(if timestamp_count >= 6 { 3 } else { 1 }),
-                    }
-                }),
+                timestamp_writes: self
+                    .timestamps
+                    .as_ref()
+                    .map(|query_set| pass_timestamps(query_set, rays_timing)),
             });
             pass.set_pipeline(&self.pipeline);
             pass.set_bind_group(0, &**bindings, &[]);
@@ -962,51 +1009,56 @@ impl GpuTracer {
                 self.timestamps.as_ref(),
             );
         }
-        if cpu_bytes > 0 {
+        if !layout.faces.is_empty() {
             encoder.copy_buffer_to_buffer(
                 &self.output.buffer,
                 0,
                 &readback.buffer,
-                0,
-                cpu_bytes as u64,
+                layout.faces.start as u64,
+                layout.faces.len() as u64,
             );
         }
         if picks > 0
             && let Some(resident) = &self.resident
         {
             let (count, count_offset, records, budget) = resident.mirror_buffers();
-            debug_assert_eq!(budget, mirror_records);
+            debug_assert_eq!(budget, layout.mirror_records);
             encoder.copy_buffer_to_buffer(
                 count,
                 count_offset,
                 &readback.buffer,
-                mirror_offset as u64,
+                layout.mirror_count as u64,
                 4,
             );
             encoder.copy_buffer_to_buffer(
                 records,
                 0,
                 &readback.buffer,
-                mirror_offset as u64 + 16,
-                (mirror_records as usize * resident::MIRROR_RECORD_BYTES) as u64,
+                layout.mirror.start as u64,
+                layout.mirror.len() as u64,
             );
             let (records, offset, count) = resident.pick_records();
             encoder.copy_buffer_to_buffer(
                 records,
                 offset,
                 &readback.buffer,
-                picks_offset as u64,
+                layout.picks.start as u64,
                 u64::from(count) * 16,
             );
         }
         if let Some(query) = &self.timestamps {
-            encoder.resolve_query_set(query, 0..timestamp_count, &self.timestamp_resolve.buffer, 0);
+            encoder.resolve_query_set(
+                query,
+                0..timed_passes * 2,
+                &self.timestamp_resolve.buffer,
+                0,
+            );
             encoder.copy_buffer_to_buffer(
                 &self.timestamp_resolve.buffer,
                 0,
                 &readback.buffer,
-                readback_bytes as u64,
-                timestamp_bytes,
+                layout.timestamps.start as u64,
+                layout.timestamps.len() as u64,
             );
         }
         let submitted = Instant::now();
@@ -1016,7 +1068,7 @@ impl GpuTracer {
         let (sender, receiver) = mpsc::sync_channel(1);
         readback
             .buffer
-            .slice(0..readback_bytes as u64 + timestamp_bytes)
+            .slice(0..layout.timestamps.end as u64)
             .map_async(wgpu::MapMode::Read, move |result| {
                 let _ = sender.send(result);
             });
@@ -1026,11 +1078,7 @@ impl GpuTracer {
             submission,
             completion: std::sync::Mutex::new(receiver),
             submitted,
-            face_bytes: cpu_bytes,
-            picks,
-            mirror_records,
-            bytes: readback_bytes,
-            timestamp_bytes: timestamp_bytes as usize,
+            layout,
             samples,
             prepare_ms: self.last_prepare_ms,
             ready: false,
@@ -1046,11 +1094,7 @@ impl GpuTracer {
         let readback::Readback {
             buffer: readback,
             submitted,
-            face_bytes,
-            picks,
-            mirror_records,
-            bytes: readback_bytes,
-            timestamp_bytes,
+            layout,
             samples,
             prepare_ms,
             ..
@@ -1059,14 +1103,14 @@ impl GpuTracer {
         self.last_prepare_ms = prepare_ms;
         let view = readback
             .buffer
-            .slice(0..readback_bytes as u64 + timestamp_bytes as u64)
+            .slice(0..layout.timestamps.end as u64)
             .get_mapped_range()
             .expect("the buffer is mapped once map_async completes");
         self.last_snapshot_latency_ms = submitted.elapsed().as_secs_f32() * 1000.0;
         let timestamp_ms = if self.timestamps.is_some() {
             // Sum actual compute passes, not the gaps between encoders. Some
             // Metal devices cannot pair timestamps across separate passes.
-            view[readback_bytes..]
+            view[layout.timestamps]
                 .chunks_exact(16)
                 .map(|pair| {
                     let begin = u64::from_le_bytes(pair[..8].try_into().unwrap());
@@ -1088,15 +1132,15 @@ impl GpuTracer {
         for (face, bytes) in work
             .faces
             .iter_mut()
-            .zip(view[..face_bytes].chunks_exact(RESULT_BYTES))
+            .zip(view[layout.faces].chunks_exact(RESULT_BYTES))
         {
-            let values: [f32; 24] = std::array::from_fn(|i| {
+            let values: [f32; RESULT_BYTES / 4] = std::array::from_fn(|i| {
                 f32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap())
             });
-            let mean = decode_spectrum(&values[0..4], values[4]);
-            let second = decode_spectrum(&values[8..12], values[12]);
+            let read = decode_face(&values);
             // Unloaded-space samples are excluded from both mean and count.
-            let known = values[5] as u32;
+            // Without the resident tier this is the trace's own (f32) count.
+            let known = values[face_record::word(face_record::FACE_SAMPLES, face_record::Y)] as u32;
             let count = face.samples.saturating_add(known).min(HISTORY_LIMIT);
             let alpha = if known == 0 {
                 0.0
@@ -1104,30 +1148,28 @@ impl GpuTracer {
                 (known as f32 / count as f32).min(1.0)
             };
             if self.resident.is_some() {
-                let count = values[5].to_bits() & 0x3fff_ffff;
-                face.radiance = mean;
-                face.second_moment = second;
-                face.samples = count;
-                face.gpu_settled = Some(values[5].to_bits() & 0x8000_0000 != 0);
-                face.sequence = values[6].to_bits();
-                face.presentation = Vec4::new(values[7], values[13], values[14], values[15]);
+                face.radiance = read.radiance;
+                face.second_moment = read.second_moment;
+                face.samples = read.samples;
+                face.gpu_settled = Some(read.settled);
+                face.sequence = read.sequence;
+                face.presentation = read.presentation;
             } else {
-                face.radiance += (mean - face.radiance) * alpha;
-                face.second_moment += (second - face.second_moment) * alpha;
+                face.radiance += (read.radiance - face.radiance) * alpha;
+                face.second_moment += (read.second_moment - face.second_moment) * alpha;
                 face.samples = count;
                 face.sequence = face.sequence.wrapping_add(samples);
             }
-            face.direct = decode_spectrum(&values[16..20], values[20]);
-            face.custom_direct = Vec3::new(values[21], values[22], values[23]);
+            face.direct = read.direct;
+            face.custom_direct = read.custom_direct;
             face.updated_at = Some(submitted);
         }
-        let mirror_offset = face_bytes;
-        if picks > 0
+        if !layout.picks.is_empty()
             && let Some(resident) = &self.resident
         {
             let word = |at: usize| u32::from_le_bytes(view[at..at + 4].try_into().unwrap());
-            let count = word(mirror_offset).min(mirror_records) as usize;
-            for record in view[mirror_offset + 16..]
+            let count = word(layout.mirror_count).min(layout.mirror_records) as usize;
+            for record in view[layout.mirror]
                 .chunks_exact(resident::MIRROR_RECORD_BYTES)
                 .take(count)
             {
@@ -1137,36 +1179,36 @@ impl GpuTracer {
                 let Some((voxel, face)) = resident.picked_face(slot, incarnation) else {
                     continue;
                 };
-                let values: [f32; 24] = std::array::from_fn(|i| f32::from_bits(word(4 + i)));
+                let values: [f32; RESULT_BYTES / 4] =
+                    std::array::from_fn(|i| f32::from_bits(word(4 + i)));
+                let read = decode_face(&values);
                 let mirrored = super::work::FaceWork {
-                    gpu_settled: Some(values[5].to_bits() & 0x8000_0000 != 0),
+                    gpu_settled: Some(read.settled),
                     voxel,
                     face,
-                    radiance: decode_spectrum(&values[0..4], values[4]),
-                    second_moment: decode_spectrum(&values[8..12], values[12]),
-                    direct: decode_spectrum(&values[16..20], values[20]),
-                    custom_direct: Vec3::new(values[21], values[22], values[23]),
-                    samples: values[5].to_bits() & 0x3fff_ffff,
+                    radiance: read.radiance,
+                    second_moment: read.second_moment,
+                    direct: read.direct,
+                    custom_direct: read.custom_direct,
+                    samples: read.samples,
                     history_cap: u32::MAX,
                     rollback: false,
                     material: 0,
                     revision_cap: u32::MAX,
-                    sequence: values[6].to_bits(),
+                    sequence: read.sequence,
                     updated_at: Some(submitted),
-                    presentation: Vec4::new(values[7], values[13], values[14], values[15]),
+                    presentation: read.presentation,
                     resident: UVec2::new(slot, incarnation),
                 };
                 work.picked.push((mirrored, tag));
             }
         }
-        // Picked faces' donor lists build in the next batch, from the pick
-        // records (slot, merged count after any retention cap, incarnation).
-        if picks > 0
+        // This batch's picks, from their records (slot, revision tag, merged
+        // count, incarnation): the merge marks a pick that raced a change.
+        if !layout.picks.is_empty()
             && let Some(resident) = &mut self.resident
         {
-            let picks_offset =
-                mirror_offset + 16 + mirror_records as usize * resident::MIRROR_RECORD_BYTES;
-            for record in view[picks_offset..readback_bytes].chunks_exact(16) {
+            for record in view[layout.picks].chunks_exact(16) {
                 let word =
                     |i: usize| u32::from_le_bytes(record[i * 4..i * 4 + 4].try_into().unwrap());
                 let (slot, tag, incarnation) = (word(0), word(1), word(3));
@@ -1197,8 +1239,6 @@ impl GpuTracer {
         } else {
             self.pipeline_key.2
         };
-        #[cfg(test)]
-        let lanes = self.fixed_path_lanes.unwrap_or(lanes);
         let key = (
             transport.bounces,
             transport.reach < super::tracer::MAX_PATH_DISTANCE,
@@ -1251,7 +1291,6 @@ impl GpuTracer {
     }
 }
 
-/// RGB in a vec4 lane group; the fourth lane is unused and zero.
 /// Trace a batch's change footprints into their reserved Light events, before
 /// preparation applies (and the view tier copies) the events.
 fn dispatch_footprints(tracer: &mut GpuTracer, encoder: &mut wgpu::CommandEncoder) {
@@ -1313,11 +1352,47 @@ fn dispatch_footprints(tracer: &mut GpuTracer, encoder: &mut wgpu::CommandEncode
     pass.dispatch_workgroups(tasks.div_ceil(64), 1, 1);
 }
 
-fn spectrum_vec(energy: Vec3) -> Vec4 {
-    energy.extend(0.0)
-}
-fn decode_spectrum(value: &[f32], _unused: f32) -> Vec3 {
+/// RGB in a vec4 lane group; the fourth lane is unused and zero.
+fn decode_spectrum(value: &[f32]) -> Vec3 {
     Vec3::new(value[0], value[1], value[2]).finite_or_zero()
+}
+
+/// A resident face's statistics as read back: the result records of its
+/// world-cache record, with `SETTLED` in the count word. A CPU-traced face's
+/// result and a statistics-mirror record share this layout.
+struct ReadbackFace {
+    radiance: Vec3,
+    second_moment: Vec3,
+    direct: Vec3,
+    custom_direct: Vec3,
+    samples: u32,
+    settled: bool,
+    sequence: u32,
+    presentation: Vec4,
+}
+
+fn decode_face(values: &[f32; RESULT_BYTES / 4]) -> ReadbackFace {
+    use face_record::{
+        FACE_CUSTOM_DIRECT, FACE_DIRECT, FACE_MEAN, FACE_MOMENT, FACE_SAMPLES, FACE_SHOWN_COPY,
+        READBACK_COUNT, SETTLED, W, X, Y, Z, word,
+    };
+    let at = |record, component| values[word(record, component)];
+    let count = at(FACE_SAMPLES, Y).to_bits();
+    ReadbackFace {
+        radiance: decode_spectrum(&values[word(FACE_MEAN, X)..]),
+        second_moment: decode_spectrum(&values[word(FACE_MOMENT, X)..]),
+        direct: decode_spectrum(&values[word(FACE_DIRECT, X)..]),
+        custom_direct: Vec3::from_slice(&values[word(FACE_CUSTOM_DIRECT, Y)..]),
+        samples: count & READBACK_COUNT,
+        settled: count & SETTLED != 0,
+        sequence: at(FACE_SAMPLES, Z).to_bits(),
+        presentation: Vec4::new(
+            at(FACE_SAMPLES, W),
+            at(FACE_SHOWN_COPY, Y),
+            at(FACE_SHOWN_COPY, Z),
+            at(FACE_SHOWN_COPY, W),
+        ),
+    }
 }
 /// `value` in the std430 layout GI's WGSL declares, as `ShaderBuffer::from`
 /// encoded it before Bevy 0.20 (which now copies plain bytes instead).

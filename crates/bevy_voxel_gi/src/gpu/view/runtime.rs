@@ -21,7 +21,6 @@ use bevy::{
 };
 
 const POOL_PREFIX_BYTES: usize = 16 + 65536 * 20;
-const DISPLAY_BYTES: u64 = OUTPUT_PREFIX_BYTES + MAX_VIEW_RECEIVERS as u64 * 48;
 #[derive(Resource, Clone, ExtractResource)]
 #[extract_app(bevy::render::RenderApp)]
 struct ViewSettings {
@@ -33,9 +32,6 @@ struct ViewSettings {
     pixel_bytes_allocated: u64,
     /// The host's declared geometry interest in regions (`pages::Interest`).
     interest: Option<(IVec3, IVec3)>,
-    enabled: bool,
-    inner_radius: f32,
-    view_first: bool,
     share: f32,
     noise_threshold: f32,
     spatial: f32,
@@ -91,9 +87,6 @@ pub(crate) fn install(
         pixel: FarTierSettings::default(),
         pixel_bytes_allocated: 0,
         interest: None,
-        enabled: false,
-        inner_radius: 0.0,
-        view_first: false,
         share: 0.0,
         noise_threshold: 0.031,
         spatial: 1.0,
@@ -158,21 +151,6 @@ fn configure_views(
             runtime.spatial_history.record(change, &[]);
         }
     }
-    let enabled = true;
-    if enabled != view.enabled {
-        let mut asset = ShaderBuffer::with_size(
-            if enabled {
-                DISPLAY_BYTES
-            } else {
-                EMPTY_OUTPUT_BYTES
-            },
-            default(),
-        );
-        asset.buffer_usage =
-            BufferUsages::STORAGE | BufferUsages::COPY_DST | BufferUsages::COPY_SRC;
-        view.output = buffers.add(asset);
-        material_data.far = view.output.clone();
-    }
     let pixel = settings.far_tier.normalized();
     // Sized for the largest current camera at its cell size; it grows with
     // the viewport (one shared scratch output, written per camera).
@@ -182,7 +160,7 @@ fn configure_views(
         .map(|size| pixel_output_bytes(size, pixel.cell_for(size.y)))
         .max()
         .unwrap_or(0);
-    if enabled && needed > view.pixel_bytes_allocated {
+    if needed > view.pixel_bytes_allocated {
         let mut asset = ShaderBuffer::with_size(needed, default());
         asset.buffer_usage =
             BufferUsages::STORAGE | BufferUsages::COPY_DST | BufferUsages::COPY_SRC;
@@ -193,9 +171,6 @@ fn configure_views(
     if view.pixel != pixel {
         view.pixel = pixel;
     }
-    view.enabled = enabled;
-    view.inner_radius = 0.0;
-    view.view_first = true;
     view.share = settings.gpu_share() * (1.0 - settings.world_budget_fraction());
     view.noise_threshold = settings.noise_threshold();
     view.spatial = settings.spatial_reconstruction.clamp(0.0, 1.0);
@@ -230,16 +205,13 @@ struct Control {
     interest_min: IVec4,
     interest_max: IVec4,
 }
-/// Byte offsets of `Control` words that native tests rewrite in place
-/// (`history.w`: view-first; `cache.x`: writable epoch).
-#[cfg(test)]
-pub(super) const CONTROL_VIEW_FIRST_OFFSET: u64 = 64 * 2 + 16 * 3 + 12;
+/// Byte offset of `Control::cache.x` (the writable epoch), which native
+/// tests rewrite in place.
 #[cfg(test)]
 pub(super) const CONTROL_EPOCH_OFFSET: u64 = 64 * 2 + 16 * 5;
 #[derive(Clone, Copy, Default, ShaderType)]
 struct Wave {
     range: UVec4,
-    ticket: UVec4,
 }
 
 /// A view-tier storage buffer, or `None` past the device's limits (the
@@ -272,8 +244,12 @@ impl History {
     fn new(device: &RenderDevice, count: u32) -> Option<Self> {
         Some(Self {
             receivers: storage(device, "Far receiver identities", count as usize * 32)?,
-            paths: storage(device, "Far retained path records", count as usize * 128)?,
-            tails: storage(device, "Far unfinished paths", count as usize * 128)?,
+            paths: storage(
+                device,
+                "Far retained path records",
+                count as usize * PATH_BYTES,
+            )?,
+            tails: storage(device, "Far unfinished paths", count as usize * TAIL_BYTES)?,
             estimates: storage(device, "Far raw estimates", count as usize * 64)?,
             hash: storage(
                 device,
@@ -332,7 +308,7 @@ struct CameraState {
     previous_clip: Option<Mat4>,
     current: usize,
     grid: UVec2,
-    discovery_view: Option<(Mat4, UVec4, f32, u32)>,
+    discovery_view: Option<(Mat4, UVec4, u32)>,
     valid: bool,
     control: UploadBuffer,
     params: UploadBuffer,
@@ -390,33 +366,23 @@ struct Kernel {
     bindings: [Vec<u32>; 3],
 }
 fn shader(multisampled: bool) -> String {
-    let source = include_str!("../../../shaders/voxel_view_runtime.wgsl").replace(
-        "// #include voxel_view_trace.wgsl\n",
-        include_str!("../../../shaders/voxel_view_trace.wgsl"),
-    );
-    let source = include_retention(&include_paths(&source));
-    let source = source.replace(
-        "// #include voxel_view_cache.wgsl\n",
-        include_str!("../../../shaders/voxel_view_cache.wgsl"),
-    );
-    let source = source.replace(
-        "// #include voxel_view_discovery.wgsl\n",
-        include_str!("../../../shaders/voxel_view_discovery.wgsl"),
-    );
-    let source = source.replace(
-        "// #include voxel_view_pixels.wgsl\n",
-        include_str!("../../../shaders/voxel_view_pixels.wgsl"),
-    );
+    let mut source = crate::gpu::compose(include_str!("../../../shaders/voxel_view_runtime.wgsl"));
     if multisampled {
-        source
-            .replace("texture_depth_2d", "texture_depth_multisampled_2d")
-            .replace(
-                "var normals: texture_2d<f32>",
-                "var normals: texture_multisampled_2d<f32>",
-            )
-    } else {
-        source
+        for (single, multi) in [
+            (
+                "var depth: texture_depth_2d;",
+                "var depth: texture_depth_multisampled_2d;",
+            ),
+            (
+                "var normals: texture_2d<f32>;",
+                "var normals: texture_multisampled_2d<f32>;",
+            ),
+        ] {
+            assert_eq!(source.matches(single).count(), 1, "{single}");
+            source = source.replacen(single, multi, 1);
+        }
     }
+    source
 }
 
 #[derive(Resource)]
@@ -775,7 +741,7 @@ fn render_view(
         .clear_buffer(&output.buffer, 0, Some(32));
     ctx.command_encoder()
         .clear_buffer(&pixel_output.buffer, 0, Some(PIXEL_HEADER_BYTES));
-    if !settings.enabled || renderer.unavailable {
+    if renderer.unavailable {
         renderer.cameras.clear();
         scene.1.lock().unwrap().clear();
         return;
@@ -813,7 +779,7 @@ fn render_view(
         renderer.frame_seconds = elapsed;
         renderer
             .budget
-            .begin_frame(&device, elapsed, settings.share, settings.view_first);
+            .begin_frame(&device, elapsed, settings.share);
         settings
             .sun_flips
             .lock()
@@ -936,32 +902,20 @@ fn render_view(
     let clip = view
         .clip_from_world
         .unwrap_or_else(|| view.clip_from_view * view.world_from_view.affine().inverse());
-    let discovery_view = (clip, view.viewport, settings.inner_radius, msaa.samples());
+    let discovery_view = (clip, view.viewport, msaa.samples());
     let discovery_stable = camera.valid && camera.discovery_view == Some(discovery_view);
     let discovery_compatible = camera.valid
-        && camera
-            .discovery_view
-            .is_some_and(|(_, viewport, radius, samples)| {
-                viewport == view.viewport
-                    && radius == settings.inner_radius
-                    && samples == msaa.samples()
-            });
+        && camera.discovery_view.is_some_and(|(_, viewport, samples)| {
+            viewport == view.viewport && samples == msaa.samples()
+        });
     camera.discovery_view = Some(discovery_view);
     let control = Control {
         world_from_clip: clip.inverse(),
         clip_from_world: clip,
-        camera: view
-            .world_from_view
-            .translation()
-            .extend(settings.inner_radius),
+        camera: view.world_from_view.translation().extend(0.0),
         viewport: view.viewport,
         grid: UVec4::new(grid.x, grid.y, count, hash_mask),
-        history: UVec4::new(
-            if camera.valid { count } else { 0 },
-            hash_mask,
-            frame.0,
-            u32::from(settings.view_first),
-        ),
+        history: UVec4::new(if camera.valid { count } else { 0 }, hash_mask, frame.0, 0),
         display: Vec4::new(
             settings.noise_threshold,
             settings.spatial,
@@ -972,7 +926,7 @@ fn render_view(
             UVec4::new(
                 cache.epoch,
                 cache.origin.elapsed().as_millis() as u32,
-                u32::from(cache.enabled && settings.view_first),
+                u32::from(cache.enabled),
                 0,
             )
         }),
@@ -1032,7 +986,6 @@ fn render_view(
             &queue,
             &crate::gpu::std430(&vec![Wave {
                 range: UVec4::new(camera.cursor, work, 3, 0),
-                ticket: UVec4::ZERO,
             }]),
         )
         .unwrap();
@@ -1379,15 +1332,13 @@ mod tests {
                 "interest_max",
             ],
         );
-        let wave = Wave {
-            range: u(1),
-            ticket: u(2),
-        };
         crate::gpu::reflect::assert_mirrors(
-            &crate::gpu::std430(&wave),
+            &crate::gpu::std430(&Wave { range: u(1) }),
             reflection.layout("ViewWave"),
-            &["range", "ticket"],
+            &["range"],
         );
+        assert_eq!(reflection.layout("ViewPath").1 as usize, PATH_BYTES);
+        assert_eq!(reflection.layout("ViewContinuation").1 as usize, TAIL_BYTES);
         // Far tier: cell histories are allocated at 48 bytes, the output
         // header is PIXEL_HEADER_BYTES.
         assert_eq!(reflection.layout("PixelHistory").1, 48);
@@ -1446,7 +1397,8 @@ mod tests {
                 panic!("FarOutput must be a struct");
             };
             assert_eq!(members.last().unwrap().offset as u64, OUTPUT_PREFIX_BYTES);
-            assert_eq!(*span as u64, EMPTY_OUTPUT_BYTES);
+            // The unsized tail starts with one 48-byte FarPixel.
+            assert_eq!(*span as u64, OUTPUT_PREFIX_BYTES + 48);
             let pool = &module
                 .types
                 .iter()

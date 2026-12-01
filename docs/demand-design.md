@@ -4,13 +4,17 @@ Branch `explore/demand-rays`, from `explore/demand-selectivity` (`a6ce5df`).
 The belief design it replaces, with its results, is
 `docs/history/demand-belief.md`. Written 2026-11-27; results at the end.
 
+The fixture results here (cliff, cavern, canyon, caves, torus and
+`terrain-gi`, including the terrain timings) come from a private host's
+harness. They can't be rerun from this repository. The lab's results, such
+as `house`, can.
+
 ## What the belief prototype taught us
 
-Three investigations on the engine fixtures (notes in each worktree's
-`target/`: `cavern-accuracy.md`, `cliff-minimum.md`, `caves-demand.md`):
+Three investigations on a private host's fixtures:
 
 - **Undeclared is not empty, and held air never reached the tracer.** The
-  engine declares held air with `pages_empty`, but GI kept that on the CPU
+  host declares held air with `pages_empty`, but GI kept that on the CPU
   for demand. Strict rays read every missing region as unknown when geometry
   lies beyond it. In the sealed cavern almost every bounce and sun-at-bounce
   ray was dropped: near-black, noisy, about 6× too dark on the floor. The
@@ -47,7 +51,7 @@ Three investigations on the engine fixtures (notes in each worktree's
 | `demand/rank.rs`: seeds, portal flood, sun columns, probes, clusters | a CPU model of transport the tracer already performs |
 | `Belief` (`Expected`/`Open`), `PageFaces`, `PageKnowledge`, faces in `SceneBuildResult` | inputs only the model needed |
 | `Ranker`, `BasisKey`, the `CameraView` list in `track_cameras` | re-rank scheduling for the model |
-| `VoxelGiDemand::need(page)` for declared pages | no host uses it (the engine adapter reads only `generation` and `requests`) |
+| `VoxelGiDemand::need(page)` for declared pages | no host uses it (a private host's adapter reads only `generation` and `requests`) |
 | "treats the rest as empty" in the README | false: undeclared space is unknown |
 
 ## Add
@@ -119,23 +123,23 @@ host's (see "Demand is the connector's", below).
 - GI tests: a declared-empty page is crossed as air by the CPU and GPU
   traversals; the tally records the page a strict ray stopped at, and
   requests follow the largest shares.
-- Engine fixtures, same GI build, demand variants `window` (reference),
-  `off` and `gi`: cliff, cavern, canyon, caves, torus (narrow tube, wide
-  hole), plus `terrain-gi`. Report lane loads, packed MB, FLIP to the
+- A private host's fixtures, same GI build, demand variants `window`
+  (reference), `off` and `gi`: cliff, cavern, canyon, caves, torus (narrow
+  tube, wide hole), plus `terrain-gi`. Report loads, packed MB, FLIP to the
   reference with its repeat, and coverage.
 - Material improvement: on cliff, cavern and torus, `gi` closes at least 90%
   of `off`'s gap to the reference, with fewer loads than the belief
   prototype on every fixture.
 
-## Results (engine, 2026-11-27)
+## Results on a private host (2026-11-27)
 
-GI `2365929` with voxel_engine `experiment/gi-belief-demand` (`1ec68a5`,
-adapter unchanged). Radius 16 (`terrain-gi` 32), 1440p offscreen, single
-runs, Apple M4. FLIP mean is against `window` (the whole view window loaded)
-on the same GI, so the reference now gets held air as air; its repeat sets
-the noise. Lane loads are chunks the ambient lane loaded for demand.
+GI `2365929`, with the host's adapter unchanged from the belief results.
+Radius 16 (`terrain-gi` 32), 1440p offscreen, single runs, Apple M4. FLIP
+mean is against `window` (the whole view window loaded) on the same GI, so
+the reference now gets held air as air; its repeat sets the noise. Loads
+are chunks the host loaded for demand.
 
-| Scene | Lane loads: belief / rays (window) | FLIP: no demand / rays / reference repeat |
+| Scene | Loads: belief / rays (window) | FLIP: no demand / rays / reference repeat |
 |---|---|---|
 | cliff, sun behind | 1,568 / 2,196 (6,381) | 0.54 / 0.0068 / 0.0002 |
 | cavern lit through shafts | 137 / 48 (3,953) | 0.105 / 0.026 / 0.0071 |
@@ -167,11 +171,12 @@ Raw runs: `target/demand-rays/` (`run.sh`, `stats.py`, `flip.sh`).
 
 Belief with the caves fix (`claude/caves-demand-aa4068` `b0b766a`) plus the
 air fix, branch `explore/demand-belief-air` `a945949`, against rays
-(`2365929`). Same engine (`1ec68a5`), two interleaved rounds each, FLIP
-against the same window reference. Repeats agree to 0.0001–0.001. Reference
-noise is a second window run (and the belief build's window).
+(`2365929`). Both ran on the same build of a private host, two interleaved
+rounds each, FLIP against the same window reference. Repeats agree to
+0.0001–0.001. Reference noise is a second window run (and the belief
+build's window).
 
-| Scene | Lane loads: belief / rays | FLIP: belief / rays | Reference noise |
+| Scene | Loads: belief / rays | FLIP: belief / rays | Reference noise |
 |---|---|---|---|
 | cliff | 1,264 / 2,195 | 0.0149 / 0.0067 | 0.0002–0.0007 |
 | cavern | 114 / 48 | 0.0112–0.0119 / 0.0254–0.0263 | 0.0071–0.0113 |
@@ -191,15 +196,15 @@ noise is a second window run (and the belief build's window).
 
 ## Why rays fell short on the cavern (2026-11-27)
 
-Traced with `VOXEL_GI_DEMAND_TRACE` (GI `explore/demand-rays`, engine
-`1ec68a5`, single runs):
+Traced with `VOXEL_GI_DEMAND_TRACE` (GI `explore/demand-rays` on a private
+host, single runs):
 - **The cavern's leftover error is a small, even brightening:** rays' mean
   |ΔL| against the reference is 0.00052, belief's 0.00019, the reference's
   repeat 0.00010. The pages behind it each carry less than the 2e-4 floor:
   85 pages hold 0.8% of the traced light between a tenth of the floor and
   the floor.
 - **Its top requests are sky,** chunk row 4 above the shafts (9.6% of the
-  light), outside the engine's rows. They are never loaded and need not be:
+  light), outside the host's rows. They are never loaded and need not be:
   rays out through a shaft do see sky.
 - **The narrow torus's error is not demand's.** Almost nothing reaches
   undeclared space there (0.02%), and no demand, rays and belief all
@@ -226,10 +231,10 @@ undeclared space with geometry beyond it and are dropped:
 
 ## Direction hints (2026-11-27)
 
-Requests carry the rays' direction (GI `b9c243e`). The engine adapter offers,
-behind each requested chunk, the next six unknown chunks along it, stopping
-at held geometry (engine `1fa9dc7`), like the discovery raster's lookahead.
-Single runs; FLIP against the same window references as above.
+Requests carry the rays' direction (GI `b9c243e`). A private host's adapter
+offers, behind each requested chunk, the next six unknown chunks along it,
+stopping at held geometry, like the lookahead in the host's own view
+discovery. Single runs; FLIP against the same window references as above.
 
 | Scene | No hints, floor 2e-4 | Hints, floor 2e-4 | Hints, floor 2e-5 | Reference noise |
 |---|---|---|---|---|
@@ -240,17 +245,17 @@ Single runs; FLIP against the same window references as above.
 | narrow torus | 0, 0.0057 | 0, 0.0058 | 48, 0.0045 | 0.0024 |
 | `terrain-gi` | 178, 0.0070 | 333, 0.0069 | 1,806, 0.0068 | 0.0064 |
 
-(Lane loads, FLIP mean.)
+(Loads, FLIP mean.)
 
 - **Hints buy speed, not fewer loads.** Within the 5 s capture the cliff
   gets twice as close (0.0067 to 0.0036), and with the lower floor it
   reaches the reference's own noise. Prefetching along the rays loads
   chunks the round trips would have reached later, or never.
-- **The loads cost memory, not time.** The lane's whole work stays at or
-  under 0.16 s, with no lane frame over 16.7 ms outside the cavern (whose
-  frames are that slow without demand too). Engine memory rises: the cliff
-  holds 37.5–45.0 MB against 28.8, `terrain-gi` 86–110 MB against 83, for
-  nothing visible there.
+- **The loads cost memory, not time.** The host's whole demand loading
+  stays at or under 0.16 s, with no frame over 16.7 ms while it loads,
+  except in the cavern (whose frames are that slow without demand too).
+  The host's memory rises: the cliff holds 37.5–45.0 MB against 28.8,
+  `terrain-gi` 86–110 MB against 83, for nothing visible there.
 - Hints with the lower floor are the first variant at or near the
   reference on every scene where demand matters.
 
@@ -262,7 +267,7 @@ loads. GPU geometry got a page level instead of a separate structure for it
 header (an air page keeps its regions' skip boxes), and a mixed page points
 at its eight regions' headers in one block.
 
-Tried and replaced on the way, all measured on the engine fixtures:
+Tried and replaced on the way, all measured on a private host's fixtures:
 - **A bitmask table of declared-empty pages** beside the regions (`122f76b`,
   reverted): memory fell, but the regions' distance field could not see the
   declared pages, and view tracing slowed 0.3-0.6 ms.
@@ -285,9 +290,9 @@ is outside GI's view passes and not yet attributed.
 
 ## Profiling the page directory (2026-11-27)
 
-Metal System Trace (the engine's `docs/render-profiling.md` process; traces
-and temporary files on the external disk, raw kernel traces removed),
-`terrain-gi` full window, 1440p, per frame:
+Metal System Trace (traces and temporary files on the external disk, raw
+kernel traces removed), on a private host's `terrain-gi` full window,
+1440p, per frame:
 - **Not traversal or lookups.** Microbenchmarks with identical results on
   both builds: a million rays through a terrain-like scene (4.09-4.11 ms),
   50 million point lookups at the window's scale (4.95-5.00 ms). A fresh
@@ -399,22 +404,21 @@ Why the page level cost speed, and what a coarser level would need:
 
 ## Pacing from used-up evidence (2026-11-29, dropped)
 
-The engine paces GI's demand for free: its ambient lane opens only once
-discovery proves the view complete. A host that loads its view
-continuously has no such gate, so branch `experiment/demand-resolved-share`
-(GI `bd3173f`, `5e8baf6`, notes `e37164f`; engine
-`experiment/gi-belief-demand-resolved` `e6f9fe8`, adapter gate deleted)
-tried pacing inside GI. Evidence ending at a page the host declared before
-GI's GPU took it in is used up; GI published `ceil(ranked × (1 − used-up
-share))` requests.
+A private host paces GI's demand for free. It loads chunks for demand only
+once its view discovery proves the view complete. A host that loads its
+view continuously has no such gate, so branch
+`experiment/demand-resolved-share` (GI `bd3173f`, `5e8baf6`, notes
+`e37164f`, with the host's own gate deleted) tried pacing inside GI.
+Evidence ending at a page the host declared before GI's GPU took it in is
+used up; GI published `ceil(ranked × (1 − used-up share))` requests.
 
-On the engine fixtures (1440p offscreen, M4) the per-readback share rose to
+On the host's fixtures (1440p offscreen, M4) the per-readback share rose to
 0.5–1.0 while the view loaded and fell under 0.1 about 0.2 s after it
 settled on cliff, cavern, torus and caves. On open terrain and the canyon
 it never rose above 0.04–0.07: sun corners end in sky above the window the
 host never loads, which dilutes it. Measured over the decayed estimate
-instead, it lagged by the estimate's one second half-life. On the engine
-it changed nothing visible (its lane already waits), and cost the cavern
+instead, it lagged by the estimate's one second half-life. On the host it
+changed nothing visible (it already waits for its view), and cost the cavern
 15% of its loads at the edge of the reference's noise. Frame times matched
 on every scene. A total-light threshold was considered and rejected: the
 undeclared share spans 0.00002 (torus) to 1.75 (terrain) across scenes
@@ -431,7 +435,7 @@ does not pace it. Raw runs: `target/demand-rays/runs/rs*`.
   loaded. Before that most requests name pages the view is about to load.
 - **Lookahead is the host's.** Each request keeps its `direction` (rays'
   heading weighted by their light) so a connector can look ahead with what
-  its engine offers (the engine's adapter walks unknown chunks; another
+  its engine offers (a private host's adapter walks unknown chunks; another
   host could query generator bounds or coarse levels). GI does no
   lookahead of its own.
 - **`need` is a share in 0–1.** The mean of a page's path share and sun

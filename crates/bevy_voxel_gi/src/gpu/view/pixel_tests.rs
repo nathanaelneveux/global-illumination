@@ -182,7 +182,7 @@ impl Far {
             camera: Vec4::new(16., 100., 16., 0.),
             viewport: UVec4::new(0, 0, 16, 16),
             grid: UVec4::new(GRID, GRID, GRID * GRID, self.mask),
-            history: UVec4::new(0, self.mask, frame, 1),
+            history: UVec4::new(0, self.mask, frame, 0),
             pixel_axis: Vec4::new(0., -1., 0., 4.),
             pixel_grid: UVec4::new(
                 self.pixels.cells.x,
