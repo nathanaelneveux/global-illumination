@@ -140,7 +140,9 @@ fn advance_view_path(index: u32) {
         // The receiver's own light counts at full weight for demand.
         demand_weight = 1.0;
         record.emitter = sample_emitter(receiver.surface, normal, stream, sequence, 0u).value.rgb;
-        record.direct = direct_at(receiver.surface, normal).value.rgb;
+        // No pass reads the receiver's direct light (`trace_view_paths`
+        // records it for tests). Its shadow rays only tally demand.
+        if params.extra.x != 0.0 { _ = direct_at(receiver.surface, normal); }
         record.stream = stream;
         state = begin_path(receiver.surface + normal * 0.001, record.direction, normal);
     } else {
