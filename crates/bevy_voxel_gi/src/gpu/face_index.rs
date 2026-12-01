@@ -8,7 +8,7 @@ use super::*;
 
 /// Empty marker: face 7 does not exist.
 const EMPTY: [u32; 4] = [0, 0, 0, u32::MAX];
-const SLOT_BITS: u32 = 29;
+pub(super) const SLOT_BITS: u32 = 29;
 /// GPU probing gives up after this many entries and treats the face as uncached.
 pub(super) const MAX_PROBE: usize = 64;
 

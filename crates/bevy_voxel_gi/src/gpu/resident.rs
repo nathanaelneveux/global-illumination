@@ -3,10 +3,16 @@
 //! retires only affected regions; recycled slots are initialized before use.
 use super::super::color::LUMINANCE;
 use super::super::world::{AIR, FACE_OFFSETS, REGION_EDGE};
+use super::face_record::{
+    FACE_CUSTOM_DIRECT, FACE_DIRECT, FACE_MEAN, FACE_MOMENT, FACE_RECORDS, FACE_SAMPLES,
+    FACE_SHOWN, FACE_SHOWN_COPY, FACE_STAMPS, RESULT_RECORDS, SLOT_IDENTITY, SLOT_RECORDS,
+    SLOT_SCHEDULE, W, X, Y, Z, identity_word, slot_word, word,
+};
 use super::*;
 use bevy::platform::collections::{HashMap, HashSet};
 
-const RECORD_BYTES: usize = 144;
+/// One face's world-cache record (voxel_face_record.wgsl).
+const RECORD_BYTES: usize = FACE_RECORDS as usize * 16;
 /// Per-slot pre-merge statistics and merge revision (three uint4s).
 const CHECKPOINT_BYTES: usize = 48;
 /// Input word y: a seed index below this bit. Otherwise bit 30 requests a
@@ -14,18 +20,18 @@ const CHECKPOINT_BYTES: usize = 48;
 const NO_SEED: u32 = 0x8000_0000;
 const ROLLBACK: u32 = 0x4000_0000;
 const NO_CAP: u32 = 0x3fff_ffff;
-/// Per-slot GPU metadata, three uint4s: identity `(voxel.xyz, face |
-/// META_LIVE)` so GPU passes can address faces by slot alone, then
+/// Per-slot GPU metadata, `SLOT_RECORDS` uint4s: identity `(voxel.xyz,
+/// identity_word)` so GPU passes can address faces by slot alone, then
 /// scheduling and ranking records owned by GPU passes (zeroed at allocation).
-const META_BYTES: usize = 48;
-const META_WORDS: u32 = (META_BYTES / 4) as u32;
-const META_LIVE: u32 = 8;
+const META_BYTES: usize = SLOT_RECORDS as usize * 16;
+#[cfg(test)]
+const META_WORDS: u32 = SLOT_RECORDS * 4;
 /// GPU selection scratch: three 256-bucket histograms, thresholds,
 /// remainders, tie counters and the pick total.
 const SELECTION_WORDS: usize = 4 * 256 + 4 * 3 + 2;
 /// A statistics-mirror record: a header and six uint4s. The GPU emits at most
 /// `TraceWork::mirror_budget` per batch; the CPU merges only those.
-pub(super) const MIRROR_RECORD_BYTES: usize = 7 * 16;
+pub(super) const MIRROR_RECORD_BYTES: usize = (1 + RESULT_RECORDS as usize) * 16;
 const SEL_MIRRORS: u64 = 1037;
 static SHADER: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
     super::compose(include_str!("../../shaders/voxel_accumulate.wgsl"))
@@ -380,7 +386,8 @@ impl ResidentAccumulator {
                     if !present && let Some(slot) = self.slots.remove(key) {
                         self.face_index.remove(key.0, key.1);
                         self.free.push(slot.index);
-                        self.meta_writes.write(slot.index * META_WORDS + 3, 0);
+                        self.meta_writes
+                            .write(slot_word(slot.index, SLOT_IDENTITY, W), 0);
                         self.by_index[slot.index as usize] = None;
                     }
                     present
@@ -407,7 +414,8 @@ impl ResidentAccumulator {
                             };
                             self.face_index.remove(key.0, key.1);
                             self.free.push(slot.index);
-                            self.meta_writes.write(slot.index * META_WORDS + 3, 0);
+                            self.meta_writes
+                                .write(slot_word(slot.index, SLOT_IDENTITY, W), 0);
                             self.by_index[slot.index as usize] = None;
                         }
                     }
@@ -448,8 +456,8 @@ impl ResidentAccumulator {
                     // Material replacement (the probe was relit).
                     slot.material = face.material;
                     self.meta_writes.write(
-                        slot.index * META_WORDS + 3,
-                        key.1 as u32 | META_LIVE | (u32::from(face.material) << 16),
+                        slot_word(slot.index, SLOT_IDENTITY, W),
+                        identity_word(key.1, face.material),
                     );
                 }
                 // GPU state is authoritative: only a new slot is seeded. A
@@ -467,7 +475,7 @@ impl ResidentAccumulator {
                     slot.revision = job.revision;
                     slot.model_epoch = job.source_revision;
                     self.meta_writes
-                        .write(slot.index * META_WORDS + 6, job.revision as u32);
+                        .write(slot_word(slot.index, SLOT_SCHEDULE, Z), job.revision as u32);
                     seed = (self.seed_bytes.len() / RECORD_BYTES) as u32;
                     encode_seed(&mut self.seed_bytes, face, slot.incarnation, self.origin);
                 } else if slot.revision != job.revision
@@ -476,7 +484,7 @@ impl ResidentAccumulator {
                     slot.revision = job.revision;
                     slot.model_epoch = job.source_revision;
                     self.meta_writes
-                        .write(slot.index * META_WORDS + 6, job.revision as u32);
+                        .write(slot_word(slot.index, SLOT_SCHEDULE, Z), job.revision as u32);
                     // The explicit relight/stale/source cap (zero on restart),
                     // never the CPU's count: that mirror can lag the GPU.
                     seed = NO_SEED | face.revision_cap.min(NO_CAP);
@@ -541,8 +549,10 @@ impl ResidentAccumulator {
             slot.incarnation = self.incarnation;
             slot.revision = ensure.revision;
             slot.model_epoch = ensure.source_revision;
-            self.meta_writes
-                .write(slot.index * META_WORDS + 6, ensure.revision as u32);
+            self.meta_writes.write(
+                slot_word(slot.index, SLOT_SCHEDULE, Z),
+                ensure.revision as u32,
+            );
             let seed = (self.seed_bytes.len() / RECORD_BYTES) as u32;
             encode_seed(
                 &mut self.seed_bytes,
@@ -781,12 +791,12 @@ impl ResidentAccumulator {
             self.by_index.resize(index as usize + 1, None);
         }
         self.by_index[index as usize] = Some(key);
-        let base = index * META_WORDS;
+        let base = slot_word(index, SLOT_IDENTITY, X);
         for (word, value) in [
             key.0.x as u32,
             key.0.y as u32,
             key.0.z as u32,
-            key.1 as u32 | META_LIVE | (u32::from(material) << 16),
+            identity_word(key.1, material),
             0,
             0,
             0,
@@ -1424,52 +1434,42 @@ fn encode_seed(
     incarnation: u32,
     origin: Instant,
 ) {
+    // Unwritten words stay zero: the unused ones, each spectrum's w, and
+    // FACE_SUNLIGHT (no corner sunlight seen yet).
     let mut words = [0_u32; RECORD_BYTES / 4];
-    for (base, energy) in [
-        (0, face.radiance),
-        (8, face.second_moment),
-        (16, face.direct),
-    ] {
-        for (i, value) in energy
-            .extend(0.0)
-            .to_array()
-            .into_iter()
-            .chain([0.0])
-            .enumerate()
-        {
-            words[base + i] = value.to_bits();
+    let mut put = |record, component, values: &[f32]| {
+        for (i, value) in values.iter().enumerate() {
+            words[word(record, component) + i] = value.to_bits();
         }
-    }
-    words[5] = face.samples;
-    words[6] = face.sequence;
-    for (i, value) in face.custom_direct.to_array().into_iter().enumerate() {
-        words[21 + i] = value.to_bits();
-    }
-    for (i, value) in face.presentation.to_array().into_iter().enumerate() {
-        words[24 + i] = value.to_bits();
-    }
-    words[28] = incarnation;
+    };
+    put(FACE_MEAN, X, &face.radiance.to_array());
+    put(FACE_MOMENT, X, &face.second_moment.to_array());
+    put(FACE_DIRECT, X, &face.direct.to_array());
+    put(FACE_CUSTOM_DIRECT, Y, &face.custom_direct.to_array());
+    let shown = face.presentation.to_array();
+    put(FACE_SHOWN, X, &shown);
     // Initialize final presentation even before the first accumulation pass.
-    words[7] = words[24];
-    words[13] = words[25];
-    words[14] = words[26];
-    words[15] = words[27];
-    // Record 7 .y/.z: the temporal clock (worker-clock ms of the last
-    // measurement) and its valid flag. Record 8, the corner sunlight word the
-    // view tier last saw, stays zero: none yet.
+    put(FACE_SAMPLES, W, &shown[..1]);
+    put(FACE_SHOWN_COPY, Y, &shown[1..]);
+    words[word(FACE_SAMPLES, Y)] = face.samples;
+    words[word(FACE_SAMPLES, Z)] = face.sequence;
+    words[word(FACE_STAMPS, X)] = incarnation;
+    // FACE_STAMPS .y/.z: the temporal clock (worker-clock ms of the last
+    // measurement) and its valid flag.
     if let Some(time) = face.updated_at {
-        words[29] = if time >= origin {
+        words[word(FACE_STAMPS, Y)] = if time >= origin {
             time.duration_since(origin).as_millis() as u32
         } else {
             0_u32.wrapping_sub(origin.duration_since(time).as_millis() as u32)
         };
-        words[30] = 1;
+        words[word(FACE_STAMPS, Z)] = 1;
     }
     bytes.extend(words.into_iter().flat_map(u32::to_le_bytes));
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::face_record::LIVE;
     use super::*;
 
     fn assert_slot_metadata(gpu: &GpuTracer) {
@@ -1488,7 +1488,7 @@ mod tests {
                     key.0.x as u32,
                     key.0.y as u32,
                     key.0.z as u32,
-                    key.1 as u32 | META_LIVE
+                    key.1 as u32 | LIVE
                 ],
                 "slot {}",
                 slot.index
@@ -1498,7 +1498,7 @@ mod tests {
         for (index, live) in live.into_iter().enumerate() {
             if !live {
                 let flags = words[index * META_WORDS as usize + 3];
-                assert_eq!(flags & META_LIVE, 0, "freed slot {index} still live");
+                assert_eq!(flags & LIVE, 0, "freed slot {index} still live");
             }
         }
     }
@@ -1574,6 +1574,39 @@ mod tests {
                 "mirror",
             ],
         );
+    }
+
+    #[test]
+    fn face_record_mirrors_the_shader() {
+        use super::super::face_index::SLOT_BITS;
+        use super::super::face_record::*;
+        let reflection = crate::gpu::reflect::Reflection::new(&SHADER);
+        for (name, value) in [
+            ("FACE_RECORDS", FACE_RECORDS),
+            ("RESULT_RECORDS", RESULT_RECORDS),
+            ("FACE_MEAN", FACE_MEAN),
+            ("FACE_SAMPLES", FACE_SAMPLES),
+            ("FACE_MOMENT", FACE_MOMENT),
+            ("FACE_SHOWN_COPY", FACE_SHOWN_COPY),
+            ("FACE_DIRECT", FACE_DIRECT),
+            ("FACE_CUSTOM_DIRECT", FACE_CUSTOM_DIRECT),
+            ("FACE_SHOWN", FACE_SHOWN),
+            ("FACE_STAMPS", FACE_STAMPS),
+            ("READBACK_COUNT", READBACK_COUNT),
+            ("SETTLED", SETTLED),
+            ("SLOT_RECORDS", SLOT_RECORDS),
+            ("SLOT_IDENTITY", SLOT_IDENTITY),
+            ("SLOT_SCHEDULE", SLOT_SCHEDULE),
+            ("LIVE", LIVE),
+            ("MATERIAL_SHIFT", MATERIAL_SHIFT),
+            ("NO_SEED", NO_SEED),
+            ("ROLLBACK", ROLLBACK),
+            ("INPUT_CAP", NO_CAP),
+            ("INDEX_FACE_SHIFT", SLOT_BITS),
+            ("INDEX_SLOT", (1 << SLOT_BITS) - 1),
+        ] {
+            assert_eq!(reflection.constant(name), value, "{name}");
+        }
     }
 
     #[test]

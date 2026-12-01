@@ -12,10 +12,10 @@ fn shared_slot(receiver: ViewReceiver, material: u32) -> u32 {
     for (var attempt = 0u; attempt < header.y; attempt++) {
         let entry = cache_index[bucket + 1u];
         if entry.w == 0xffffffffu { return 0xffffffffu; }
-        if all(bitcast<vec3<i32>>(entry.xyz) == receiver.voxel) && (entry.w >> 29u) == receiver.face {
-            let slot = entry.w & 0x1fffffffu;
-            let key = shared_meta[slot * 3u];
-            if (key.w & 8u) == 0u || (key.w >> 16u) != material { return 0xffffffffu; }
+        if all(bitcast<vec3<i32>>(entry.xyz) == receiver.voxel) && (entry.w >> INDEX_FACE_SHIFT) == receiver.face {
+            let slot = entry.w & INDEX_SLOT;
+            let key = shared_meta[slot * SLOT_RECORDS + SLOT_IDENTITY];
+            if (key.w & LIVE) == 0u || (key.w >> MATERIAL_SHIFT) != material { return 0xffffffffu; }
             return slot;
         }
         bucket = (bucket + 1u) & header.x;
@@ -39,10 +39,10 @@ fn load_shared_face(index: u32, receiver: ViewReceiver) {
         estimates[index].identity.w = 0u;
         return;
     }
-    let base = slot * 9u;
-    let incarnation = shared_state[base + 7u].x;
-    let count = shared_state[base + 1u].y & 0x7fffffffu;
-    let next = shared_state[base + 1u].z;
+    let base = slot * FACE_RECORDS;
+    let incarnation = shared_state[base + FACE_STAMPS].x;
+    let count = shared_state[base + FACE_SAMPLES].y & SAMPLE_COUNT;
+    let next = shared_state[base + FACE_SAMPLES].z;
     atomicAdd(&queue[QUEUE_CACHE_LOADS], 1u);
     // On first admission retain the better-supported valid estimate. Histories
     // may share path prefixes: do NOT sum their counts or mix them as independent
@@ -54,16 +54,16 @@ fn load_shared_face(index: u32, receiver: ViewReceiver) {
             // was not reserved against this authority; start a fresh attempt.
             continuations[index].status = 0u;
         }
-        estimate.mean = vec4(bitcast<vec4<f32>>(shared_state[base]).rgb, f32(count));
-        estimate.moment = vec4(bitcast<vec4<f32>>(shared_state[base + 2u]).rgb,
-            bitcast<f32>(shared_meta[slot * 3u + 1u].x));
+        estimate.mean = vec4(bitcast<vec4<f32>>(shared_state[base + FACE_MEAN]).rgb, f32(count));
+        estimate.moment = vec4(bitcast<vec4<f32>>(shared_state[base + FACE_MOMENT]).rgb,
+            bitcast<f32>(shared_meta[slot * SLOT_RECORDS + SLOT_SCHEDULE].x));
         estimate.identity.x = next;
     } else {
         atomicAdd(&queue[QUEUE_CACHE_PROMOTIONS], 1u);
         estimate.identity.x = max(estimate.identity.x, next);
     }
     if estimate.shown.w == 0.0 && count > 0u {
-        let shown = bitcast<vec4<f32>>(shared_state[base + 6u]);
+        let shown = bitcast<vec4<f32>>(shared_state[base + FACE_SHOWN]);
         estimate.shown = select(vec4(estimate.mean.rgb, 1.0), shown, shown.w > 0.0);
     }
     // A face entering view (again) compares the corners it just traced with
@@ -72,7 +72,7 @@ fn load_shared_face(index: u32, receiver: ViewReceiver) {
     // faces are already admitted; their refresh reports their own flips.
     if estimate.identity.w != incarnation {
         report_sun_flips(receiver, face_normal(receiver.face), estimate.identity.y,
-            shared_state[base + 8u].x, estimate.identity.z);
+            shared_state[base + FACE_SUNLIGHT].x, estimate.identity.z);
     }
     estimate.identity.w = incarnation;
     let pending = continuations[index].status == 1u;
@@ -89,7 +89,7 @@ fn load_shared_face(index: u32, receiver: ViewReceiver) {
     // command buffer, before another scheduler can consume the cursor. Keeping
     // it would skip QMC indices according to path length and bias the prefix.
     let starts = visits - select(0u, 1u, pending && visits > 0u);
-    shared_state[base + 1u].z = first + starts;
+    shared_state[base + FACE_SAMPLES].z = first + starts;
     atomicStore(&queue[QUEUE_PREFIX + view.grid.z + index], first);
     estimate.identity.x = select(first, paths[index].sequence, pending);
     estimates[index] = estimate;
@@ -119,11 +119,11 @@ fn prior_donor(voxel: vec3<i32>, face: u32) -> FacePrior {
     }
     let slot = shared_slot(key, voxel_material(voxel));
     if slot != 0xffffffffu {
-        let base = slot * 9u;
-        let count = shared_state[base + 1u].y & 0x7fffffffu;
+        let base = slot * FACE_RECORDS;
+        let count = shared_state[base + FACE_SAMPLES].y & SAMPLE_COUNT;
         if count >= CACHE_MIN_SAMPLES && f32(count) > donor.weight {
-            donor = FacePrior(bitcast<vec4<f32>>(shared_state[base]).rgb,
-                bitcast<vec4<f32>>(shared_state[base + 2u]).rgb, f32(count));
+            donor = FacePrior(bitcast<vec4<f32>>(shared_state[base + FACE_MEAN]).rgb,
+                bitcast<vec4<f32>>(shared_state[base + FACE_MOMENT]).rgb, f32(count));
         }
     }
     return donor;
@@ -224,34 +224,36 @@ fn store_shared_faces(@builtin(global_invocation_id) id: vec3<u32>) {
     let estimate = estimates[id.x];
     let slot = shared_slot(receiver, estimate.identity.y);
     if slot == 0xffffffffu { return; }
-    let base = slot * 9u;
-    if estimate.identity.w != shared_state[base + 7u].x { return; }
+    let base = slot * FACE_RECORDS;
+    if estimate.identity.w != shared_state[base + FACE_STAMPS].x { return; }
     let count = u32(estimate.mean.w);
-    let changed_count = (shared_state[base + 1u].y & 0x7fffffffu) != count;
-    let changed_mean = any(shared_state[base].rgb != bitcast<vec3<u32>>(estimate.mean.rgb));
-    shared_state[base] = vec4(bitcast<vec3<u32>>(estimate.mean.rgb), 0u);
-    shared_state[base + 2u] = vec4(bitcast<vec3<u32>>(estimate.moment.rgb), 0u);
-    shared_state[base + 1u].x = 0u;
-    shared_state[base + 3u].x = 0u;
-    shared_state[base + 1u].y = count | select(0u, 0x80000000u, estimate.moment.w > 0.0);
-    shared_state[base + 1u].z = atomicLoad(&queue[QUEUE_PREFIX + view.grid.z + id.x]);
-    shared_meta[slot * 3u + 1u].x = bitcast<u32>(estimate.moment.w);
+    let changed_count = (shared_state[base + FACE_SAMPLES].y & SAMPLE_COUNT) != count;
+    let changed_mean = any(shared_state[base + FACE_MEAN].rgb != bitcast<vec3<u32>>(estimate.mean.rgb));
+    shared_state[base + FACE_MEAN] = vec4(bitcast<vec3<u32>>(estimate.mean.rgb), 0u);
+    shared_state[base + FACE_MOMENT] = vec4(bitcast<vec3<u32>>(estimate.moment.rgb), 0u);
+    shared_state[base + FACE_SAMPLES].x = 0u;
+    shared_state[base + FACE_SHOWN_COPY].x = 0u;
+    shared_state[base + FACE_SAMPLES].y = count | select(0u, CHANGED, estimate.moment.w > 0.0);
+    shared_state[base + FACE_SAMPLES].z = atomicLoad(&queue[QUEUE_PREFIX + view.grid.z + id.x]);
+    shared_meta[slot * SLOT_RECORDS + SLOT_SCHEDULE].x = bitcast<u32>(estimate.moment.w);
     // The presentation prior can contain borrowed support, but never enters
     // raw mean/moments or the physical count read by cached_energy.
-    shared_state[base + 6u] = bitcast<vec4<u32>>(estimate.shown);
-    // The corners last seen, for the next time this face enters view (record
-    // 8 is otherwise unused; zero is unknown, so never-seen faces never flip).
-    if estimate.identity.z != 0u { shared_state[base + 8u].x = estimate.identity.z; }
-    shared_state[base + 1u].w = bitcast<u32>(estimate.shown.x);
-    shared_state[base + 3u].y = bitcast<u32>(estimate.shown.y);
-    shared_state[base + 3u].z = bitcast<u32>(estimate.shown.z);
-    shared_state[base + 3u].w = bitcast<u32>(estimate.shown.w);
+    shared_state[base + FACE_SHOWN] = bitcast<vec4<u32>>(estimate.shown);
+    // The corners last seen, for the next time this face enters view (the
+    // rest of FACE_SUNLIGHT is unused; zero is unknown, so never-seen faces
+    // never flip).
+    if estimate.identity.z != 0u { shared_state[base + FACE_SUNLIGHT].x = estimate.identity.z; }
+    shared_state[base + FACE_SAMPLES].w = bitcast<u32>(estimate.shown.x);
+    shared_state[base + FACE_SHOWN_COPY].y = bitcast<u32>(estimate.shown.y);
+    shared_state[base + FACE_SHOWN_COPY].z = bitcast<u32>(estimate.shown.z);
+    shared_state[base + FACE_SHOWN_COPY].w = bitcast<u32>(estimate.shown.w);
     // Refresh the scheduler's compact rank, not CPU mirror data. No extra
     // readback is introduced by visible sampling.
     if changed_mean || changed_count {
         let noise = sqrt(max(estimate.moment.rgb - estimate.mean.rgb * estimate.mean.rgb, vec3(0.0)))
             / (vec3(0.002) + abs(estimate.mean.rgb));
-        shared_meta[slot * 3u + 2u] = vec4(bitcast<u32>(max(noise.x, max(noise.y, noise.z))), view.cache.y,
-            bitcast<u32>(max(estimate.mean.x, max(estimate.mean.y, estimate.mean.z))), 0xa0000000u | count);
+        shared_meta[slot * SLOT_RECORDS + SLOT_RANK] = vec4(bitcast<u32>(max(noise.x, max(noise.y, noise.z))),
+            view.cache.y, bitcast<u32>(max(estimate.mean.x, max(estimate.mean.y, estimate.mean.z))),
+            MEASURED | MIRROR_STALE | count);
     }
 }

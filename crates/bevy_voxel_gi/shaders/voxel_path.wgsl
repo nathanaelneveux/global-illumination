@@ -48,9 +48,10 @@ struct Energy {
 @group(0) @binding(4) var<storage, read> materials: array<Material>;
 @group(0) @binding(5) var<storage, read> lights: array<Light>;
 @group(0) @binding(8) var<storage, read> emitter_words: array<vec4<u32>>;
-// Resident measurements (nine uint4s per slot) and the (voxel, face) -> slot
-// index. A path that reaches a measured face ends there with that face's
-// cached incident energy instead of tracing further bounces.
+// Resident measurements (FACE_RECORDS uint4s per slot) and the (voxel,
+// face) -> slot index. A path that reaches a measured face ends there with
+// that face's cached incident energy instead of tracing further bounces.
+// #include voxel_face_record.wgsl
 @group(0) @binding(9) var<storage, read> cache_state: array<vec4<u32>>;
 @group(0) @binding(10) var<storage, read> cache_index: array<vec4<u32>>;
 // A cached face ends a path once its mean's relative standard error is at
@@ -113,13 +114,12 @@ fn cached_energy(voxel: vec3<i32>, face: u32) -> CachedEnergy {
     for (var attempt = 0u; attempt < header.y; attempt += 1u) {
         let entry = cache_index[slot + 1u];
         if entry.w == 0xffffffffu { return cached; }
-        if all(bitcast<vec3<i32>>(entry.xyz) == voxel) && (entry.w >> 29u) == face {
-            let base = (entry.w & 0x1fffffffu) * 9u;
-            let words = cache_state[base + 1u];
-            // The high bit marks a face changed by an edit in this batch.
-            if words.y < CACHE_MIN_SAMPLES || (words.y & 0x80000000u) != 0u { return cached; }
+        if all(bitcast<vec3<i32>>(entry.xyz) == voxel) && (entry.w >> INDEX_FACE_SHIFT) == face {
+            let base = (entry.w & INDEX_SLOT) * FACE_RECORDS;
+            let words = cache_state[base + FACE_SAMPLES];
+            if words.y < CACHE_MIN_SAMPLES || (words.y & CHANGED) != 0u { return cached; }
             cached.found = true;
-            cached.value = bitcast<vec4<f32>>(cache_state[base]);
+            cached.value = bitcast<vec4<f32>>(cache_state[base + FACE_MEAN]);
             return cached;
         }
         slot = (slot + 1u) & mask;

@@ -28,10 +28,14 @@ static SHADER: std::sync::LazyLock<String> =
     std::sync::LazyLock::new(|| compose(include_str!("../shaders/voxel_trace.wgsl")));
 
 /// The fragments a shader can include with a `// #include <name>` line.
-const FRAGMENTS: [(&str, &str); 8] = [
+const FRAGMENTS: [(&str, &str); 9] = [
     (
         "voxel_common.wgsl",
         include_str!("../shaders/voxel_common.wgsl"),
+    ),
+    (
+        "voxel_face_record.wgsl",
+        include_str!("../shaders/voxel_face_record.wgsl"),
     ),
     (
         "voxel_path.wgsl",
@@ -107,10 +111,11 @@ pub(crate) fn scoped<T>(device: &RenderDevice, build: impl FnOnce() -> T) -> Res
     }
 }
 
-const RESULT_BYTES: usize = 96;
+const RESULT_BYTES: usize = face_record::RESULT_RECORDS as usize * 16;
 const TASK_BYTES: usize = 32;
 
 mod face_index;
+mod face_record;
 mod geometry;
 mod readback;
 pub(crate) mod reflect;
@@ -1107,12 +1112,13 @@ impl GpuTracer {
             .iter_mut()
             .zip(view[..face_bytes].chunks_exact(RESULT_BYTES))
         {
-            let values: [f32; 24] = std::array::from_fn(|i| {
+            let values: [f32; RESULT_BYTES / 4] = std::array::from_fn(|i| {
                 f32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap())
             });
             let read = decode_face(&values);
             // Unloaded-space samples are excluded from both mean and count.
-            let known = values[5] as u32;
+            // Without the resident tier this is the trace's own (f32) count.
+            let known = values[face_record::word(face_record::FACE_SAMPLES, face_record::Y)] as u32;
             let count = face.samples.saturating_add(known).min(HISTORY_LIMIT);
             let alpha = if known == 0 {
                 0.0
@@ -1152,7 +1158,8 @@ impl GpuTracer {
                 let Some((voxel, face)) = resident.picked_face(slot, incarnation) else {
                     continue;
                 };
-                let values: [f32; 24] = std::array::from_fn(|i| f32::from_bits(word(4 + i)));
+                let values: [f32; RESULT_BYTES / 4] =
+                    std::array::from_fn(|i| f32::from_bits(word(4 + i)));
                 let read = decode_face(&values);
                 let mirrored = super::work::FaceWork {
                     gpu_settled: Some(read.settled),
@@ -1331,10 +1338,9 @@ fn decode_spectrum(value: &[f32]) -> Vec3 {
     Vec3::new(value[0], value[1], value[2]).finite_or_zero()
 }
 
-/// A resident face's statistics as read back: the six result records of its
-/// world-cache record, with bit 31 of the count word the GPU's settled
-/// verdict. A CPU-traced face's result and a statistics-mirror record share
-/// this layout.
+/// A resident face's statistics as read back: the result records of its
+/// world-cache record, with `SETTLED` in the count word. A CPU-traced face's
+/// result and a statistics-mirror record share this layout.
 struct ReadbackFace {
     radiance: Vec3,
     second_moment: Vec3,
@@ -1346,16 +1352,27 @@ struct ReadbackFace {
     presentation: Vec4,
 }
 
-fn decode_face(values: &[f32; 24]) -> ReadbackFace {
+fn decode_face(values: &[f32; RESULT_BYTES / 4]) -> ReadbackFace {
+    use face_record::{
+        FACE_CUSTOM_DIRECT, FACE_DIRECT, FACE_MEAN, FACE_MOMENT, FACE_SAMPLES, FACE_SHOWN_COPY,
+        READBACK_COUNT, SETTLED, W, X, Y, Z, word,
+    };
+    let at = |record, component| values[word(record, component)];
+    let count = at(FACE_SAMPLES, Y).to_bits();
     ReadbackFace {
-        radiance: decode_spectrum(&values[0..4]),
-        second_moment: decode_spectrum(&values[8..12]),
-        direct: decode_spectrum(&values[16..20]),
-        custom_direct: Vec3::new(values[21], values[22], values[23]),
-        samples: values[5].to_bits() & 0x3fff_ffff,
-        settled: values[5].to_bits() & 0x8000_0000 != 0,
-        sequence: values[6].to_bits(),
-        presentation: Vec4::new(values[7], values[13], values[14], values[15]),
+        radiance: decode_spectrum(&values[word(FACE_MEAN, X)..]),
+        second_moment: decode_spectrum(&values[word(FACE_MOMENT, X)..]),
+        direct: decode_spectrum(&values[word(FACE_DIRECT, X)..]),
+        custom_direct: Vec3::from_slice(&values[word(FACE_CUSTOM_DIRECT, Y)..]),
+        samples: count & READBACK_COUNT,
+        settled: count & SETTLED != 0,
+        sequence: at(FACE_SAMPLES, Z).to_bits(),
+        presentation: Vec4::new(
+            at(FACE_SAMPLES, W),
+            at(FACE_SHOWN_COPY, Y),
+            at(FACE_SHOWN_COPY, Z),
+            at(FACE_SHOWN_COPY, W),
+        ),
     }
 }
 /// `value` in the std430 layout GI's WGSL declares, as `ShaderBuffer::from`
