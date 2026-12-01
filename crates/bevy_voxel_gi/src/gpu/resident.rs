@@ -128,8 +128,6 @@ pub(super) struct ResidentAccumulator {
     mark_bindings: Option<CachedBindings<4>>,
     /// Slot index -> face, for decoding GPU picks.
     by_index: Vec<Option<Key>>,
-    /// GPU-picked faces (address, count after that merge) whose donor lists
-    /// the next batch builds: the CPU learns of a pick only at readback.
     /// GPU pick budget and CPU traced faces of the prepared batch.
     picks: u32,
     cpu_faces: u32,
@@ -374,27 +372,24 @@ impl ResidentAccumulator {
                 affected.insert(region);
                 affected.extend(FACE_OFFSETS.map(|normal| region + normal));
             }
+            let mut removed = Vec::new();
             for region in affected {
                 let Some(keys) = self.regions.get_mut(&region) else {
                     continue;
                 };
-                keys.retain(|key| {
-                    let present = scene.material_at(key.0).is_some_and(|m| m != AIR)
-                        && scene
-                            .material_at(key.0 + FACE_OFFSETS[key.1])
-                            .is_none_or(|m| m == AIR);
-                    if !present && let Some(slot) = self.slots.remove(key) {
-                        self.face_index.remove(key.0, key.1);
-                        self.free.push(slot.index);
-                        self.meta_writes
-                            .write(slot_word(slot.index, SLOT_IDENTITY, W), 0);
-                        self.by_index[slot.index as usize] = None;
+                keys.retain(|&key| {
+                    let present = exposed(scene, key);
+                    if !present {
+                        removed.push(key);
                     }
                     present
                 });
                 if keys.is_empty() {
                     self.regions.remove(&region);
                 }
+            }
+            for key in removed {
+                self.release_slot(key);
             }
         }
         // Pages whose receivers were retired (receiver radius): release every
@@ -409,14 +404,7 @@ impl ResidentAccumulator {
                             continue;
                         };
                         for key in keys {
-                            let Some(slot) = self.slots.remove(&key) else {
-                                continue;
-                            };
-                            self.face_index.remove(key.0, key.1);
-                            self.free.push(slot.index);
-                            self.meta_writes
-                                .write(slot_word(slot.index, SLOT_IDENTITY, W), 0);
-                            self.by_index[slot.index as usize] = None;
+                            self.release_slot(key);
                         }
                     }
                 }
@@ -447,48 +435,40 @@ impl ResidentAccumulator {
             }
             for face in &mut work.faces[job.faces()] {
                 let key = (face.voxel, face.face);
-                if !self.slots.contains_key(&key) {
-                    let slot = self.allocate_slot(key, face.material);
-                    self.slots.insert(key, slot);
-                }
-                let slot = self.slots.get_mut(&key).unwrap();
-                if slot.material != face.material {
-                    // Material replacement (the probe was relit).
-                    slot.material = face.material;
-                    self.meta_writes.write(
-                        slot_word(slot.index, SLOT_IDENTITY, W),
-                        identity_word(key.1, face.material),
-                    );
-                }
                 // GPU state is authoritative: only a new slot is seeded. A
                 // changed probe revision caps the GPU history (zero on a model
                 // reset). If the CPU rejected this face's last merged batch
                 // (selected before the change, in flight then), the GPU first
                 // undoes that merge, exactly as the CPU snapshot excludes it.
-                let mut seed = NO_SEED | NO_CAP;
-                if slot.incarnation == 0 {
-                    self.incarnation = self
-                        .incarnation
-                        .checked_add(1)
-                        .ok_or("resident allocation incarnation exhausted")?;
-                    slot.incarnation = self.incarnation;
-                    slot.revision = job.revision;
-                    slot.model_epoch = job.source_revision;
-                    self.meta_writes
-                        .write(slot_word(slot.index, SLOT_SCHEDULE, Z), job.revision as u32);
-                    seed = (self.seed_bytes.len() / RECORD_BYTES) as u32;
-                    encode_seed(&mut self.seed_bytes, face, slot.incarnation, self.origin);
-                } else if slot.revision != job.revision
-                    || (job.restart && slot.model_epoch != job.source_revision)
-                {
-                    slot.revision = job.revision;
-                    slot.model_epoch = job.source_revision;
-                    self.meta_writes
-                        .write(slot_word(slot.index, SLOT_SCHEDULE, Z), job.revision as u32);
-                    // The explicit relight/stale/source cap (zero on restart),
-                    // never the CPU's count: that mirror can lag the GPU.
-                    seed = NO_SEED | face.revision_cap.min(NO_CAP);
-                }
+                let (slot, mut seed) = match self.slots.get_mut(&key) {
+                    None => self.allocate_slot(key, face, job.revision, job.source_revision)?,
+                    Some(slot) => {
+                        if slot.material != face.material {
+                            // Material replacement (the probe was relit).
+                            slot.material = face.material;
+                            self.meta_writes.write(
+                                slot_word(slot.index, SLOT_IDENTITY, W),
+                                identity_word(key.1, face.material),
+                            );
+                        }
+                        let mut seed = NO_SEED | NO_CAP;
+                        if slot.revision != job.revision
+                            || (job.restart && slot.model_epoch != job.source_revision)
+                        {
+                            slot.revision = job.revision;
+                            slot.model_epoch = job.source_revision;
+                            self.meta_writes.write(
+                                slot_word(slot.index, SLOT_SCHEDULE, Z),
+                                job.revision as u32,
+                            );
+                            // The explicit relight/stale/source cap (zero on
+                            // restart), never the CPU's count: that mirror can
+                            // lag the GPU.
+                            seed = NO_SEED | face.revision_cap.min(NO_CAP);
+                        }
+                        (*slot, seed)
+                    }
+                };
                 face.resident = UVec2::new(slot.index, slot.incarnation);
                 if seed >= NO_SEED && face.rollback && !work.shared_view_cache {
                     // Shared RGB history has additional render-queue merges.
@@ -520,46 +500,27 @@ impl ResidentAccumulator {
             let key = (ensure.face.voxel, ensure.face.face);
             // The scene may have dropped the face since publication; only the
             // current surface gets a slot, or retirement would never see it.
-            let present = scene.material_at(key.0).is_some_and(|m| m != AIR)
-                && scene
-                    .material_at(key.0 + FACE_OFFSETS[key.1])
-                    .is_none_or(|m| m == AIR);
-            if !present {
+            if !exposed(scene, key) {
                 continue;
             }
-            // Already resident (a probe recreated on the CPU, or traced
-            // first): the request still learns the slot's address.
-            if let Some(slot) = self.slots.get(&key) {
-                if slot.incarnation != 0 {
-                    self.bindings.push(ResidentBinding {
-                        voxel: key.0,
-                        face: key.1,
-                        revision: ensure.revision,
-                        source_revision: ensure.source_revision,
-                        address: UVec2::new(slot.index, slot.incarnation),
-                    });
+            let slot = match self.slots.get(&key) {
+                // Already resident (a probe recreated on the CPU, or traced
+                // first): the request still learns the slot's address.
+                Some(&slot) => slot,
+                None => {
+                    let (slot, seed) = self.allocate_slot(
+                        key,
+                        &ensure.face,
+                        ensure.revision,
+                        ensure.source_revision,
+                    )?;
+                    // Seed-only record: no trace task, no cap.
+                    for word in [slot.index, seed, u32::MAX, u32::MAX] {
+                        self.ensure_bytes.extend_from_slice(&word.to_le_bytes());
+                    }
+                    slot
                 }
-                continue;
-            }
-            let mut slot = self.allocate_slot(key, ensure.face.material);
-            self.incarnation = self
-                .incarnation
-                .checked_add(1)
-                .ok_or("resident allocation incarnation exhausted")?;
-            slot.incarnation = self.incarnation;
-            slot.revision = ensure.revision;
-            slot.model_epoch = ensure.source_revision;
-            self.meta_writes.write(
-                slot_word(slot.index, SLOT_SCHEDULE, Z),
-                ensure.revision as u32,
-            );
-            let seed = (self.seed_bytes.len() / RECORD_BYTES) as u32;
-            encode_seed(
-                &mut self.seed_bytes,
-                &ensure.face,
-                slot.incarnation,
-                self.origin,
-            );
+            };
             self.bindings.push(ResidentBinding {
                 voxel: key.0,
                 face: key.1,
@@ -567,11 +528,6 @@ impl ResidentAccumulator {
                 source_revision: ensure.source_revision,
                 address: UVec2::new(slot.index, slot.incarnation),
             });
-            // Seed-only record: no trace task, no cap.
-            for word in [slot.index, seed, u32::MAX, u32::MAX] {
-                self.ensure_bytes.extend_from_slice(&word.to_le_bytes());
-            }
-            self.slots.insert(key, slot);
         }
         // GPU picks append after the CPU's traced faces: unused records stay
         // 0xffffffff, which every pass skips.
@@ -599,20 +555,11 @@ impl ResidentAccumulator {
                 .upload(device, queue, &self.index_scatter_bytes)?;
         }
         self.inputs.upload(device, queue, &self.input_bytes)?;
-        {
-            let previous = self.checkpoint.buffer.clone();
-            let capacity = self.checkpoint.capacity;
-            if self.checkpoint.ensure(
-                device,
-                (self.high_water as usize * CHECKPOINT_BYTES).max(16),
-            )? {
-                let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("Preserve GI merge checkpoints during growth"),
-                });
-                encoder.copy_buffer_to_buffer(&previous, 0, &self.checkpoint.buffer, 0, capacity);
-                queue.submit([encoder.finish()]);
-            }
-        }
+        self.checkpoint.grow_preserving(
+            device,
+            queue,
+            self.high_water as usize * CHECKPOINT_BYTES,
+        )?;
         self.seeds.upload(device, queue, &self.seed_bytes)?;
         self.events.append(&mut work.retention_events);
         let footprints = if self.trace_footprints {
@@ -620,7 +567,15 @@ impl ResidentAccumulator {
         } else {
             Vec::new()
         };
-        let encoded = encode_events(&mut self.event_bytes, &mut self.measure_bytes, &self.events);
+        // With no world receivers there is no outgoing-light measurement.
+        // Zero observations are not evidence of a dark edit: advertise
+        // unknown flux so all consumers use the shared distance rule.
+        let encoded = encode_events(
+            &mut self.event_bytes,
+            &mut self.measure_bytes,
+            &self.events,
+            self.high_water > 0,
+        );
         self.footprint_count = footprints.len() as u32;
         self.footprint_threads =
             encode_footprints(&mut self.footprint_bytes, &footprints, &self.events);
@@ -635,28 +590,9 @@ impl ResidentAccumulator {
             }
             self.footprint_sums.upload(device, queue, &sums)?;
         }
-        if self.high_water == 0 {
-            // With no world receivers there is no outgoing-light measurement.
-            // Zero observations are not evidence of a dark edit: advertise
-            // unknown flux so all consumers use the shared distance rule.
-            for bound in self.event_bytes[encoded.events as usize * 48..].chunks_exact_mut(32) {
-                let kind = u32::from_le_bytes(bound[28..32].try_into().unwrap());
-                if kind & 7 == 6 {
-                    bound[28..32].copy_from_slice(&(kind & !7).to_le_bytes());
-                }
-            }
-        }
         self.event_count = encoded.events;
-        self.measure_entries = if self.high_water == 0 {
-            0
-        } else {
-            encoded.entries
-        };
-        self.measure_positions = if self.high_water == 0 {
-            0
-        } else {
-            encoded.positions
-        };
+        self.measure_entries = encoded.entries;
+        self.measure_positions = encoded.positions;
         if self.event_count > 0 {
             self.events_buffer
                 .upload(device, queue, &self.event_bytes)?;
@@ -670,27 +606,18 @@ impl ResidentAccumulator {
         self.mirror_budget = work.mirror_budget.max(1);
         self.mirror_out
             .ensure(device, self.mirror_budget as usize * MIRROR_RECORD_BYTES)?;
+        // Keys persist across batches (rotating classification): keep them
+        // through growth; new slots have none until classified. Keys never
+        // written (including the initial allocation's, which read zero:
+        // nearest coverage) start as none.
+        let valid = self.slot_keys_valid.min(self.slot_keys.capacity);
+        if self
+            .slot_keys
+            .grow_preserving(device, queue, self.high_water as usize * 4)?
         {
-            // Keys persist across batches (rotating classification): keep
-            // them through growth; new slots have none until classified.
-            let previous = self.slot_keys.buffer.clone();
-            let capacity = self.slot_keys.capacity;
-            if self
-                .slot_keys
-                .ensure(device, (self.high_water as usize * 4).max(16))?
-            {
-                let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("Preserve GI selection keys during growth"),
-                });
-                encoder.copy_buffer_to_buffer(&previous, 0, &self.slot_keys.buffer, 0, capacity);
-                queue.submit([encoder.finish()]);
-                // Keys never written (including the initial allocation's,
-                // which read zero: nearest coverage) start as none.
-                let valid = self.slot_keys_valid.min(capacity);
-                let fresh = vec![0xff; (self.slot_keys.capacity - valid) as usize];
-                queue.write_buffer(&self.slot_keys.buffer, valid, &fresh);
-                self.slot_keys_valid = self.slot_keys.capacity;
-            }
+            let fresh = vec![0xff; (self.slot_keys.capacity - valid) as usize];
+            queue.write_buffer(&self.slot_keys.buffer, valid, &fresh);
+            self.slot_keys_valid = self.slot_keys.capacity;
         }
         let chunk = self.high_water.div_ceil(4);
         let first = (work.batch_id % 4) * chunk;
@@ -698,20 +625,8 @@ impl ResidentAccumulator {
             first.min(self.high_water),
             (first + chunk).min(self.high_water),
         );
-        {
-            let previous = self.meta.buffer.clone();
-            let capacity = self.meta.capacity;
-            if self
-                .meta
-                .ensure(device, (self.high_water as usize * META_BYTES).max(16))?
-            {
-                let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("Preserve GI slot metadata during growth"),
-                });
-                encoder.copy_buffer_to_buffer(&previous, 0, &self.meta.buffer, 0, capacity);
-                queue.submit([encoder.finish()]);
-            }
-        }
+        self.meta
+            .grow_preserving(device, queue, self.high_water as usize * META_BYTES)?;
         if self.meta_writes.count > 0 {
             self.meta_scatter
                 .upload(device, queue, &self.meta_writes.bytes)?;
@@ -776,9 +691,16 @@ impl ResidentAccumulator {
         Ok(())
     }
 
-    /// A free slot for `key`, registered in the region map and face index.
-    /// Seeding is the caller's.
-    fn allocate_slot(&mut self, key: Key, material: u8) -> Slot {
+    /// A free slot for `key`, registered in the region map, face index and
+    /// slot map, and seeded from `face` under a new incarnation. Returns the
+    /// slot and its seed's index.
+    fn allocate_slot(
+        &mut self,
+        key: Key,
+        face: &super::super::work::FaceWork,
+        revision: u64,
+        source_revision: u64,
+    ) -> Result<(Slot, u32), String> {
         let region = key.0.div_euclid(IVec3::splat(REGION_EDGE as i32));
         self.regions.entry(region).or_default().insert(key);
         let index = self.free.pop().unwrap_or_else(|| {
@@ -796,7 +718,7 @@ impl ResidentAccumulator {
             key.0.x as u32,
             key.0.y as u32,
             key.0.z as u32,
-            identity_word(key.1, material),
+            identity_word(key.1, face.material),
             0,
             0,
             0,
@@ -811,13 +733,35 @@ impl ResidentAccumulator {
         {
             self.meta_writes.write(base + word as u32, value);
         }
-        Slot {
+        self.incarnation = self
+            .incarnation
+            .checked_add(1)
+            .ok_or("resident allocation incarnation exhausted")?;
+        let slot = Slot {
             index,
-            incarnation: 0,
-            material,
-            revision: u64::MAX,
-            model_epoch: u64::MAX,
-        }
+            incarnation: self.incarnation,
+            material: face.material,
+            revision,
+            model_epoch: source_revision,
+        };
+        self.meta_writes
+            .write(slot_word(index, SLOT_SCHEDULE, Z), revision as u32);
+        let seed = (self.seed_bytes.len() / RECORD_BYTES) as u32;
+        encode_seed(&mut self.seed_bytes, face, slot.incarnation, self.origin);
+        self.slots.insert(key, slot);
+        Ok((slot, seed))
+    }
+
+    /// Frees `key`'s slot, if it has one, and clears its GPU identity.
+    fn release_slot(&mut self, key: Key) {
+        let Some(slot) = self.slots.remove(&key) else {
+            return;
+        };
+        self.face_index.remove(key.0, key.1);
+        self.free.push(slot.index);
+        self.meta_writes
+            .write(slot_word(slot.index, SLOT_IDENTITY, W), 0);
+        self.by_index[slot.index as usize] = None;
     }
 
     /// The material table's luminance albedo and emission, for measuring
@@ -872,11 +816,12 @@ impl ResidentAccumulator {
         (self.slots.get(&key)?.incarnation == incarnation).then_some(key)
     }
 
-    /// Measurements and face ownership read by path termination.
     /// Keep the index and its addressed measurements in one allocation
     /// generation. A render-view consumer may retain both across worker
     /// batches: growing just one would let an old index address recycled slots
-    /// or a new index address beyond an old measurement allocation.
+    /// or a new index address beyond an old measurement allocation. Ordinary
+    /// updates remain queue-ordered, in-place transactions. Only allocation
+    /// changes freeze an old pair; this is not a per-batch snapshot.
     fn ensure_cache_generation(&mut self, context: &GpuTransportDevice) -> Result<(), String> {
         let state_bytes = self.high_water as usize * RECORD_BYTES;
         let index_bytes = self.face_index.gpu_bytes();
@@ -908,8 +853,6 @@ impl ResidentAccumulator {
         Ok(())
     }
 
-    /// Ordinary updates remain queue-ordered, in-place transactions. Only
-    /// allocation changes freeze an old pair; this is not a per-batch snapshot.
     /// Threads and tasks of the prepared batch's shadow footprints.
     pub(super) fn footprints(&self) -> Option<(u32, u32)> {
         (self.footprint_count > 0).then_some((self.footprint_threads, self.footprint_count))
@@ -919,6 +862,7 @@ impl ResidentAccumulator {
         &self.events_buffer
     }
 
+    /// Measurements and face ownership read by path termination.
     pub(super) fn cache_buffers(&self) -> (&UploadBuffer, &UploadBuffer) {
         (&self.state, &self.face_index_buffer)
     }
@@ -1218,6 +1162,15 @@ impl ResidentAccumulator {
     }
 }
 
+/// Whether `scene` still has the face: a solid voxel with air or unloaded
+/// space beyond it.
+fn exposed(scene: &TransportScene, (voxel, face): Key) -> bool {
+    scene.material_at(voxel).is_some_and(|m| m != AIR)
+        && scene
+            .material_at(voxel + FACE_OFFSETS[face])
+            .is_none_or(|m| m == AIR)
+}
+
 /// Changed boxes per batch whose shadows the GPU traces; the rest keep only
 /// their own retention.
 const MAX_FOOTPRINTS: usize = 64;
@@ -1324,14 +1277,17 @@ fn encode_footprints(
 
 /// Event headers `(union.min, flags) (union.max, 0) (cap, 0, first bound,
 /// bounds)`, then bounds `(min, flux) (max, kind | top << 3)`. Kinds: 0
-/// unknown, 1 unload, 2 load, 3 edit, 4 light. Tops saturate to 28 bits (an
-/// air-only load's i32::MIN replaces no sky either way). Flag bit 1: a source
-/// change; `cap` applies everywhere and its bounds are spheres
+/// unknown, 1 unload, 2 load, 3 edit, 4 light, 5 sphere, 6 edit whose flux
+/// `measure_edits` measures (`finish_edits` makes it 3 or 0). Without
+/// `measurable` receivers, such an edit is unknown. Tops saturate to 28 bits
+/// (an air-only load's i32::MIN replaces no sky either way). Flag bit 1: a
+/// source change; `cap` applies everywhere and its bounds are spheres
 /// `(center, radius^2)` (f32), within which the cap is 4.
 fn encode_events(
     bytes: &mut Vec<u8>,
     measures: &mut Vec<u8>,
     events: &[super::super::retention::RetentionEvent],
+    measurable: bool,
 ) -> EncodedEvents {
     use super::super::geometry::ChangeKind;
     bytes.clear();
@@ -1379,7 +1335,9 @@ fn encode_events(
                 ChangeKind::Unload => (1, 0),
                 ChangeKind::Load { top } => (2, (saturate(top) as u32) << 3),
                 ChangeKind::Edit { measure, voxels } => {
-                    if measure {
+                    let kind = if !measure {
+                        3
+                    } else if measurable {
                         // One-voxel margin scan, measured by `measure_edits`.
                         let min = b.min - IVec3::ONE;
                         let size = (b.max - b.min + IVec3::splat(3)).as_uvec3();
@@ -1393,8 +1351,11 @@ fn encode_events(
                         }
                         entries += 1;
                         positions += count;
-                    }
-                    (if measure { 6 } else { 3 }, u32::from(urgent) << 3)
+                        6
+                    } else {
+                        0
+                    };
+                    (kind, u32::from(urgent) << 3)
                 }
                 ChangeKind::Light => (4, 0),
             };

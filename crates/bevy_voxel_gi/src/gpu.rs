@@ -313,6 +313,26 @@ impl UploadBuffer {
         Ok(true)
     }
 
+    /// `ensure`, copying the old allocation's contents into a new one.
+    fn grow_preserving(
+        &mut self,
+        device: &RenderDevice,
+        queue: &RenderQueue,
+        bytes: usize,
+    ) -> Result<bool, String> {
+        let previous = self.buffer.clone();
+        let capacity = self.capacity;
+        if !self.ensure(device, bytes)? {
+            return Ok(false);
+        }
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("Preserve GI buffer contents during growth"),
+        });
+        encoder.copy_buffer_to_buffer(&previous, 0, &self.buffer, 0, capacity);
+        queue.submit([encoder.finish()]);
+        Ok(true)
+    }
+
     /// Another handle to the same allocation, for read-only diagnostic binding.
     #[cfg(test)]
     fn shared(&self) -> Self {
@@ -1182,8 +1202,8 @@ impl GpuTracer {
                 work.picked.push((mirrored, tag));
             }
         }
-        // Picked faces' donor lists build in the next batch, from the pick
-        // records (slot, merged count after any retention cap, incarnation).
+        // This batch's picks, from their records (slot, revision tag, merged
+        // count, incarnation): the merge marks a pick that raced a change.
         if picks > 0
             && let Some(resident) = &mut self.resident
         {
@@ -1272,7 +1292,6 @@ impl GpuTracer {
     }
 }
 
-/// RGB in a vec4 lane group; the fourth lane is unused and zero.
 /// Trace a batch's change footprints into their reserved Light events, before
 /// preparation applies (and the view tier copies) the events.
 fn dispatch_footprints(tracer: &mut GpuTracer, encoder: &mut wgpu::CommandEncoder) {
@@ -1334,6 +1353,7 @@ fn dispatch_footprints(tracer: &mut GpuTracer, encoder: &mut wgpu::CommandEncode
     pass.dispatch_workgroups(tasks.div_ceil(64), 1, 1);
 }
 
+/// RGB in a vec4 lane group; the fourth lane is unused and zero.
 fn decode_spectrum(value: &[f32]) -> Vec3 {
     Vec3::new(value[0], value[1], value[2]).finite_or_zero()
 }
