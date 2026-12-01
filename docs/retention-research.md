@@ -311,6 +311,13 @@ with read-gating; neither offshoot is integrated.**
 ## Open issue: loads cut faces that cannot see them
 
 December 1, 2026. Headless `house` at 2560x1440 on an Apple M4, defaults.
+The load bound predates 0.1.0:
+- it arrived with measured retention on October 18 (`866b28e`) and became
+  the default the same day (`80dac0d`), qualified on the world cache with the
+  runs above;
+- view-owned history has applied it since October 21 (`798664e`), without
+  its own streaming check.
+
 The behavior is the same at 0.3.0 and on `cleanup/ugliest-code`.
 
 The load bound above assumes the face sees the whole loaded region: sky or
