@@ -79,16 +79,14 @@ fn trace_view_paths(@builtin(global_invocation_id) id: vec3<u32>) {
 // RGB. No partial result is a completed measurement.
 struct ViewContinuation {
     radiance: vec4<f32>,
-    extra: vec4<f32>, // reserved, reserved, previous PDF, reserved
     throughput: vec4<f32>,
     origin: vec3<f32>,
     bounce: u32,
     direction: vec3<f32>,
     status: u32, // 0 new, 1 paused, 2 complete known, 3 complete unknown, 4 inactive
     previous_position: vec3<f32>,
-    reserved0: u32,
+    previous_pdf: f32,
     previous_normal: vec3<f32>,
-    reserved1: u32,
     ticket: vec4<u32>,
 }
 struct ViewWave {
@@ -156,7 +154,7 @@ fn advance_view_path(index: u32) {
         state.direction = stored.direction;
         state.previous_position = stored.previous_position;
         state.previous_normal = stored.previous_normal;
-        state.previous_pdf = stored.extra.z;
+        state.previous_pdf = stored.previous_pdf;
         state.bounce = stored.bounce;
     }
     var steps = min(wave.range.z, 8u);
@@ -175,13 +173,13 @@ fn advance_view_path(index: u32) {
     record.known = select(0u, 1u, state.done && !state.result.unknown);
     record.continuation = select(vec3(0.0), state.result.energy.value.rgb, state.done);
     stored.radiance = state.result.energy.value;
-    stored.extra = vec4(0.0, 0.0, state.previous_pdf, 0.0);
     stored.throughput = state.throughput.value;
     stored.origin = state.origin;
     stored.bounce = state.bounce;
     stored.direction = state.direction;
     stored.status = select(1u, select(2u, 3u, state.result.unknown), state.done);
     stored.previous_position = state.previous_position;
+    stored.previous_pdf = state.previous_pdf;
     stored.previous_normal = state.previous_normal;
     stored.ticket = wave.ticket;
     paths[index] = record;

@@ -5,6 +5,8 @@ use crate::{research, sampling, world::FACE_OFFSETS};
 
 const PATH_BYTES: usize = 128;
 const PATH_WORDS: usize = PATH_BYTES / 4;
+const TAIL_BYTES: usize = 112;
+const TAIL_WORDS: usize = TAIL_BYTES / 4;
 mod wave;
 
 #[derive(Clone, Copy, Default, ShaderType)]
@@ -34,7 +36,7 @@ fn view_path_shader_and_receiver_layout_validate() {
     for (name, bytes) in [
         ("ViewReceiver", 32),
         ("ViewPath", PATH_BYTES),
-        ("ViewContinuation", 128),
+        ("ViewContinuation", TAIL_BYTES),
         ("ViewWave", 32),
     ] {
         let layout = module

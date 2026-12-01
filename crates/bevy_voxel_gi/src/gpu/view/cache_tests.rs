@@ -518,11 +518,11 @@ fn native_two_way_cache_reserved_paths_match_furnace_energy() {
     let tail = crate::gpu::maintenance_tests::read_words(
         &f.gpu.context,
         &f.camera.history[0].tails.buffer,
-        128,
+        TAIL_BYTES as u64,
     );
     assert_eq!(
         result[6],
-        16 + counters[2] + u32::from(tail[19] == 1),
+        16 + counters[2] + u32::from(tail[15] == 1),
         "unused reservations must not create path-length-dependent QMC gaps"
     );
     assert!(((mean - expected).abs() / expected).max_element() < 0.015);
@@ -654,9 +654,9 @@ fn native_two_way_cache_does_not_discard_long_paths_when_background_advances() {
     let independent = crate::gpu::maintenance_tests::read_words(
         &f.gpu.context,
         &f.camera.history[0].tails.buffer,
-        128,
+        TAIL_BYTES as u64,
     );
-    assert_eq!(independent[19], 1);
+    assert_eq!(independent[15], 1);
     let first = f.resident()[6];
     f.pass("load", None);
     assert_eq!(
@@ -670,17 +670,17 @@ fn native_two_way_cache_does_not_discard_long_paths_when_background_advances() {
         crate::gpu::maintenance_tests::read_words(
             &f.gpu.context,
             &f.camera.history[0].tails.buffer,
-            128,
+            TAIL_BYTES as u64,
         )
     };
     assert_eq!(
-        read_tail(&f)[19],
+        read_tail(&f)[15],
         1,
         "fixture must exercise an unfinished path"
     );
     let mut finished = false;
     for _ in 0..64 {
-        let old_bounce = read_tail(&f)[15];
+        let old_bounce = read_tail(&f)[11];
         f.background();
         let before = f.resident();
         f.wave(1, 1);
@@ -702,13 +702,13 @@ fn native_two_way_cache_does_not_discard_long_paths_when_background_advances() {
             "background work must not replace the unfinished path"
         );
         let tail = read_tail(&f);
-        if tail[19] == 2 {
+        if tail[15] == 2 {
             assert_eq!(f.resident()[5], before[5] + 1);
             finished = true;
             break;
         }
         assert_eq!(
-            tail[15],
+            tail[11],
             old_bounce + 1,
             "the path resumes rather than restarting"
         );

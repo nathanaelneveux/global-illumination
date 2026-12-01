@@ -54,7 +54,7 @@ impl WaveHarness {
         let mut paths = UploadBuffer::new(device, "Wave records", usage);
         paths.ensure(device, count * PATH_BYTES).unwrap();
         let mut states = UploadBuffer::new(device, "Wave continuation state", usage);
-        states.ensure(device, count * 128).unwrap();
+        states.ensure(device, count * TAIL_BYTES).unwrap();
         let control = UploadBuffer::new(
             device,
             "Wave control",
@@ -155,7 +155,7 @@ impl WaveHarness {
         let states = super::super::maintenance_tests::read_words(
             &self.context,
             &self.states.buffer,
-            (self.count * 128) as u64,
+            (self.count * TAIL_BYTES) as u64,
         );
         (records, states)
     }
@@ -201,9 +201,9 @@ fn completed(records: &[u32], states: &[u32]) -> bool {
     let mut done = true;
     for (record, state) in records
         .chunks_exact(PATH_WORDS)
-        .zip(states.chunks_exact(32))
+        .zip(states.chunks_exact(TAIL_WORDS))
     {
-        let status = state[19];
+        let status = state[15];
         assert!((1..=4).contains(&status));
         assert_eq!(
             record[23] == 1,
@@ -311,7 +311,7 @@ fn view_wave_boundaries_preserve_paths_and_reject_stale_state() {
     wave.advance(1, 0, ticket);
     let (records, states) = wave.read();
     assert!(records.iter().all(|&word| word == 0));
-    assert!(states.chunks_exact(32).all(|state| state[19] == 4));
+    assert!(states.chunks_exact(TAIL_WORDS).all(|state| state[15] == 4));
 }
 
 #[test]

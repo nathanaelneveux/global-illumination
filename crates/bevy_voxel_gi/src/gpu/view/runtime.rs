@@ -233,6 +233,8 @@ fn storage(device: &RenderDevice, label: &'static str, bytes: usize) -> Option<U
         }
     }
 }
+/// Bytes per receiver of an unfinished tail (`ViewContinuation`).
+const TAIL_BYTES: usize = 112;
 struct History {
     receivers: UploadBuffer,
     paths: UploadBuffer,
@@ -246,7 +248,7 @@ impl History {
         Some(Self {
             receivers: storage(device, "Far receiver identities", count as usize * 32)?,
             paths: storage(device, "Far retained path records", count as usize * 128)?,
-            tails: storage(device, "Far unfinished paths", count as usize * 128)?,
+            tails: storage(device, "Far unfinished paths", count as usize * TAIL_BYTES)?,
             estimates: storage(device, "Far raw estimates", count as usize * 64)?,
             hash: storage(
                 device,
@@ -1339,6 +1341,7 @@ mod tests {
             reflection.layout("ViewWave"),
             &["range", "ticket"],
         );
+        assert_eq!(reflection.layout("ViewContinuation").1 as usize, TAIL_BYTES);
         // Far tier: cell histories are allocated at 48 bytes, the output
         // header is PIXEL_HEADER_BYTES.
         assert_eq!(reflection.layout("PixelHistory").1, 48);
