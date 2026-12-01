@@ -19,16 +19,6 @@ An internal cleanup. The public API is unchanged.
   across its two histories: about 33.5 MB down to 21 MB per camera at
   65,536 receivers. That is arithmetic, not a measurement.
 
-### Known limitations
-
-- Return settling on `house` (the image 400 ms after returning to a
-  view, against the same run's later image) has the same median with and
-  without the skipped direct light, FLIP about 0.0035. Runs that skip it
-  showed occasional high values: 4 of 29 between 0.0050 and 0.0164,
-  against none of 19 that trace it (highest 0.0043). That difference is
-  not yet significant. The record split and the world-cache cleanup are
-  ruled out (5 pairs, same median and throughput).
-
 ## [0.3.0] - 2026-11-30
 
 In 0.3, GI asks for the pages its own light reached, and the
