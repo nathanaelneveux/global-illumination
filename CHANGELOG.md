@@ -4,6 +4,30 @@ All notable changes to `bevy_voxel_gi`, `bevy_voxel_gi_bvw` and `bevy_voxel_gi_d
 The crates share one version. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+An internal cleanup. The public API is unchanged.
+
+### Changed
+
+- Without a demand host, view paths no longer trace the receiver's
+  direct light, which nothing reads. On the lab's `house` at 2560x1440 on
+  an Apple M4 (headless, three ABAB pairs at the same build), large views
+  completed 26-42% more view paths per millisecond of view trace. Small
+  views were mixed (-1% to +19%). Return settling was no worse in those
+  pairs.
+- The view tier's per-receiver path records shrank from 512 to 320 bytes
+  across its two histories: about 33.5 MB down to 21 MB per camera at
+  65,536 receivers. That is arithmetic, not a measurement.
+
+### Known limitations
+
+- Against 0.3.0 on `house`, return settling (the image 400 ms after
+  returning to a view, compared with the same run's later image) spread
+  more: median FLIP 0.0037 against 0.0034, with 2 of 11 runs at 0.0087
+  and 0.0164. The skipped direct light is not the cause. The record
+  split, the world-cache cleanup and run noise are not yet separated.
+
 ## [0.3.0] - 2026-11-30
 
 In 0.3, GI asks for the pages its own light reached, and the
