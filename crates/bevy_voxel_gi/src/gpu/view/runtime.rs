@@ -212,7 +212,6 @@ pub(super) const CONTROL_EPOCH_OFFSET: u64 = 64 * 2 + 16 * 5;
 #[derive(Clone, Copy, Default, ShaderType)]
 struct Wave {
     range: UVec4,
-    ticket: UVec4,
 }
 
 /// A view-tier storage buffer, or `None` past the device's limits (the
@@ -233,8 +232,6 @@ fn storage(device: &RenderDevice, label: &'static str, bytes: usize) -> Option<U
         }
     }
 }
-/// Bytes per receiver of an unfinished tail (`ViewContinuation`).
-const TAIL_BYTES: usize = 112;
 struct History {
     receivers: UploadBuffer,
     paths: UploadBuffer,
@@ -247,7 +244,11 @@ impl History {
     fn new(device: &RenderDevice, count: u32) -> Option<Self> {
         Some(Self {
             receivers: storage(device, "Far receiver identities", count as usize * 32)?,
-            paths: storage(device, "Far retained path records", count as usize * 128)?,
+            paths: storage(
+                device,
+                "Far retained path records",
+                count as usize * PATH_BYTES,
+            )?,
             tails: storage(device, "Far unfinished paths", count as usize * TAIL_BYTES)?,
             estimates: storage(device, "Far raw estimates", count as usize * 64)?,
             hash: storage(
@@ -985,7 +986,6 @@ fn render_view(
             &queue,
             &crate::gpu::std430(&vec![Wave {
                 range: UVec4::new(camera.cursor, work, 3, 0),
-                ticket: UVec4::ZERO,
             }]),
         )
         .unwrap();
@@ -1332,15 +1332,12 @@ mod tests {
                 "interest_max",
             ],
         );
-        let wave = Wave {
-            range: u(1),
-            ticket: u(2),
-        };
         crate::gpu::reflect::assert_mirrors(
-            &crate::gpu::std430(&wave),
+            &crate::gpu::std430(&Wave { range: u(1) }),
             reflection.layout("ViewWave"),
-            &["range", "ticket"],
+            &["range"],
         );
+        assert_eq!(reflection.layout("ViewPath").1 as usize, PATH_BYTES);
         assert_eq!(reflection.layout("ViewContinuation").1 as usize, TAIL_BYTES);
         // Far tier: cell histories are allocated at 48 bytes, the output
         // header is PIXEL_HEADER_BYTES.

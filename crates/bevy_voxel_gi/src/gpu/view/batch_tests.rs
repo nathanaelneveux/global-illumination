@@ -84,7 +84,6 @@ fn native_view_batches_preserve_raw_prefixes_and_pending_tails() {
                 queue,
                 &crate::gpu::std430(&vec![Wave {
                     range: UVec4::new(0, count * visits, 3, 0),
-                    ticket: UVec4::ZERO,
                 }]),
             )
             .unwrap();

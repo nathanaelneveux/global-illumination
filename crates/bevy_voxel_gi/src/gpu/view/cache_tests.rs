@@ -145,7 +145,6 @@ impl Fixture {
                 &self.gpu.context.queue,
                 &crate::gpu::std430(&vec![Wave {
                     range: UVec4::new(0, visits, hits, 0),
-                    ticket: UVec4::ZERO,
                 }]),
             )
             .unwrap();
@@ -443,12 +442,12 @@ fn native_new_face_bootstrap_is_weak_and_does_not_restart_sampling() {
         let path = crate::gpu::maintenance_tests::read_words(
             &f.gpu.context,
             &f.camera.history[0].paths.buffer,
-            128,
+            PATH_BYTES as u64,
         );
         assert_eq!(path[3], n - 1, "prior must not skip or repeat paths");
-        assert_eq!(path[23], 1, "fixture path must be known");
+        assert_eq!(path[11], 1, "fixture path must be known");
         for i in 0..3 {
-            sum[i] += f32::from_bits(path[20 + i]) + f32::from_bits(path[24 + i]);
+            sum[i] += f32::from_bits(path[8 + i]) + f32::from_bits(path[12 + i]);
         }
         let e = f.estimate();
         assert_eq!(f32::from_bits(e[3]), (n + 1) as f32);
@@ -546,7 +545,7 @@ fn native_two_way_cache_traces_each_sequence_once_across_owners() {
     let path = crate::gpu::maintenance_tests::read_words(
         &f.gpu.context,
         &f.camera.history[0].paths.buffer,
-        128,
+        PATH_BYTES as u64,
     );
     assert_eq!(path[3], before[6]);
     f.background();
@@ -560,7 +559,7 @@ fn native_two_way_cache_traces_each_sequence_once_across_owners() {
     let path = crate::gpu::maintenance_tests::read_words(
         &f.gpu.context,
         &f.camera.history[0].paths.buffer,
-        128,
+        PATH_BYTES as u64,
     );
     assert_eq!(path[3], worker[6]);
     assert_eq!(f.resident()[5], before[5] + 18);
@@ -695,7 +694,7 @@ fn native_two_way_cache_does_not_discard_long_paths_when_background_advances() {
         let path = crate::gpu::maintenance_tests::read_words(
             &f.gpu.context,
             &f.camera.history[0].paths.buffer,
-            128,
+            PATH_BYTES as u64,
         );
         assert_eq!(
             path[3], first,

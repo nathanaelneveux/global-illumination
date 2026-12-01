@@ -447,8 +447,8 @@ struct PathEnergy {
     energy: Energy,
     // Reached an unloaded region: no information, excluded from the count.
     unknown: bool,
-    // Retained by the view consumer for reconnection/replay. World-space
-    // moment reduction does not consume this field (the compiler removes it).
+    // Read only by the view qualification (`trace_view_paths`); no live pass
+    // consumes it (the compiler removes it).
     first_hit: RayResult,
 }
 // Explicit state lets a view path pause at a dispatch boundary without
