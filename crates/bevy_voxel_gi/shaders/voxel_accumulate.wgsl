@@ -22,8 +22,7 @@ struct Controls {
 @group(0) @binding(3) var<storage, read_write> state: array<vec4<u32>>;
 // Per batch: CPU traced faces, then GPU pick records (written by
 // `select_emit`; unused ones stay 0xffffffff), then cap and seed records.
-// Word y (resident.rs mirrors these): a seed index below NO_SEED; otherwise
-// ROLLBACK asks to undo the last merge, and INPUT_CAP holds a history cap.
+// Word y's flags, below (`prepare` reads them; resident.rs mirrors them).
 @group(0) @binding(4) var<storage, read_write> inputs: array<vec4<u32>>;
 const NO_SEED: u32 = 0x80000000u;
 const ROLLBACK: u32 = 0x40000000u;
