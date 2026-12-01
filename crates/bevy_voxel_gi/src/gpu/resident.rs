@@ -929,11 +929,8 @@ impl ResidentAccumulator {
         });
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("GI resident task preparation"),
-            timestamp_writes: timestamps.map(|query_set| wgpu::ComputePassTimestampWrites {
-                query_set,
-                beginning_of_pass_write_index: Some(0),
-                end_of_pass_write_index: Some(1),
-            }),
+            timestamp_writes: timestamps
+                .map(|query_set| pass_timestamps(query_set, PREPARE_TIMING)),
         });
         // Face-index changes land before the trace pass reads the index.
         if let Some(scatter) = &scatter_bindings {
@@ -1043,13 +1040,9 @@ impl ResidentAccumulator {
         // may revoke stability), before the traced faces' changes are marked.
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("GI resident selection"),
-            timestamp_writes: timestamps.filter(|_| self.picks > 0).map(|query_set| {
-                wgpu::ComputePassTimestampWrites {
-                    query_set,
-                    beginning_of_pass_write_index: Some(6),
-                    end_of_pass_write_index: Some(7),
-                }
-            }),
+            timestamp_writes: timestamps
+                .filter(|_| self.picks > 0)
+                .map(|query_set| pass_timestamps(query_set, SELECTION_TIMING)),
         });
         if self.picks > 0 {
             let classify = cached_bindings(
@@ -1150,11 +1143,8 @@ impl ResidentAccumulator {
         );
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("GI resident accumulation"),
-            timestamp_writes: timestamps.map(|query_set| wgpu::ComputePassTimestampWrites {
-                query_set,
-                beginning_of_pass_write_index: Some(4),
-                end_of_pass_write_index: Some(5),
-            }),
+            timestamp_writes: timestamps
+                .map(|query_set| pass_timestamps(query_set, ACCUMULATE_TIMING)),
         });
         pass.set_pipeline(&self.accumulate);
         pass.set_bind_group(0, &**bindings, &[]);
@@ -1278,10 +1268,10 @@ fn encode_footprints(
 /// Event headers `(union.min, flags) (union.max, 0) (cap, 0, first bound,
 /// bounds)`, then bounds `(min, flux) (max, kind | top << 3)`. Kinds: 0
 /// unknown, 1 unload, 2 load, 3 edit, 4 light, 5 sphere, 6 edit whose flux
-/// `measure_edits` measures (`finish_edits` makes it 3 or 0). Without
-/// `measurable` receivers, such an edit is unknown. Tops saturate to 28 bits
-/// (an air-only load's i32::MIN replaces no sky either way). Flag bit 1: a
-/// source change; `cap` applies everywhere and its bounds are spheres
+/// `measure_edits` measures (`finish_edits` makes it 3 or 0); unless
+/// `measurable`, such an edit is unknown. Tops saturate to 28 bits (an
+/// air-only load's i32::MIN replaces no sky either way). Flag bit 1: a source
+/// change; `cap` applies everywhere and its bounds are spheres
 /// `(center, radius^2)` (f32), within which the cap is 4.
 fn encode_events(
     bytes: &mut Vec<u8>,

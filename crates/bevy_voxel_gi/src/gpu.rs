@@ -114,6 +114,23 @@ pub(crate) fn scoped<T>(device: &RenderDevice, build: impl FnOnce() -> T) -> Res
 const RESULT_BYTES: usize = face_record::RESULT_RECORDS as usize * 16;
 const TASK_BYTES: usize = 32;
 
+/// Timestamp query pairs (begin, end) of a batch's compute passes, in
+/// dispatch order. Without the world cache's passes, a batch times only its
+/// rays, in `SYNC_RAYS_TIMING`.
+const PREPARE_TIMING: u32 = 0;
+const RAYS_TIMING: u32 = 1;
+const ACCUMULATE_TIMING: u32 = 2;
+const SELECTION_TIMING: u32 = 3;
+const SYNC_RAYS_TIMING: u32 = 0;
+
+fn pass_timestamps(query_set: &wgpu::QuerySet, pair: u32) -> wgpu::ComputePassTimestampWrites<'_> {
+    wgpu::ComputePassTimestampWrites {
+        query_set,
+        beginning_of_pass_write_index: Some(pair * 2),
+        end_of_pass_write_index: Some(pair * 2 + 1),
+    }
+}
+
 mod face_index;
 mod face_record;
 mod geometry;
@@ -549,7 +566,7 @@ impl GpuTracer {
                     .create_query_set(&wgpu::QuerySetDescriptor {
                         label: Some("GI transport timing"),
                         ty: wgpu::QueryType::Timestamp,
-                        count: 8,
+                        count: (SELECTION_TIMING + 1) * 2,
                     })
             });
         Ok(Self {
@@ -881,33 +898,28 @@ impl GpuTracer {
         }
         encode_tasks(&mut self.task_bytes, work);
         self.tasks.upload(device, queue, &self.task_bytes)?;
-        // Readback: the CPU's faces, then (with GPU picks) the
-        // statistics-mirror count and records. Picks themselves are not read
-        // back: the mirror catches up with them under a fixed budget.
-        let face_bytes = face_count * RESULT_BYTES;
-        let cpu_bytes = work.faces.len() * RESULT_BYTES;
-        let mirror_offset = cpu_bytes;
-        let mirror_records = if picks > 0 {
-            work.mirror_budget.max(1)
-        } else {
-            0
-        };
-        let picks_offset =
-            mirror_offset + 16 + mirror_records as usize * resident::MIRROR_RECORD_BYTES;
-        let readback_bytes = if picks > 0 {
-            picks_offset + picks as usize * 16
-        } else {
-            mirror_offset
-        };
         // Resident batches: preparation, rays, accumulation, then (with GPU
         // picks) selection in its own pass.
-        let timestamp_count = if self.resident.is_some() && face_count > 0 {
-            if picks > 0 { 8 } else { 6 }
+        let resident_timing = self.resident.is_some() && face_count > 0;
+        let timed_passes = if !resident_timing {
+            SYNC_RAYS_TIMING + 1
+        } else if picks > 0 {
+            SELECTION_TIMING + 1
         } else {
-            2
+            ACCUMULATE_TIMING + 1
         };
-        let timestamp_bytes = timestamp_count as u64 * 8;
-        self.output.ensure(device, face_bytes)?;
+        let rays_timing = if resident_timing {
+            RAYS_TIMING
+        } else {
+            SYNC_RAYS_TIMING
+        };
+        let layout = readback::ReadbackLayout::new(
+            work.faces.len(),
+            picks,
+            work.mirror_budget,
+            timed_passes,
+        );
+        self.output.ensure(device, face_count * RESULT_BYTES)?;
         let mut readback = self.readbacks.pop().unwrap_or_else(|| {
             UploadBuffer::new(
                 device,
@@ -915,7 +927,7 @@ impl GpuTracer {
                 BufferUsages::MAP_READ | BufferUsages::COPY_DST,
             )
         });
-        readback.ensure(device, readback_bytes + timestamp_bytes as usize)?;
+        readback.ensure(device, layout.timestamps.end)?;
         if prepare_resident
             && self
                 .resident
@@ -977,17 +989,10 @@ impl GpuTracer {
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("GI world-space rays"),
-                timestamp_writes: self.timestamps.as_ref().map(|query_set| {
-                    wgpu::ComputePassTimestampWrites {
-                        query_set,
-                        beginning_of_pass_write_index: Some(if timestamp_count >= 6 {
-                            2
-                        } else {
-                            0
-                        }),
-                        end_of_pass_write_index: Some(if timestamp_count >= 6 { 3 } else { 1 }),
-                    }
-                }),
+                timestamp_writes: self
+                    .timestamps
+                    .as_ref()
+                    .map(|query_set| pass_timestamps(query_set, rays_timing)),
             });
             pass.set_pipeline(&self.pipeline);
             pass.set_bind_group(0, &**bindings, &[]);
@@ -1004,51 +1009,56 @@ impl GpuTracer {
                 self.timestamps.as_ref(),
             );
         }
-        if cpu_bytes > 0 {
+        if !layout.faces.is_empty() {
             encoder.copy_buffer_to_buffer(
                 &self.output.buffer,
                 0,
                 &readback.buffer,
-                0,
-                cpu_bytes as u64,
+                layout.faces.start as u64,
+                layout.faces.len() as u64,
             );
         }
         if picks > 0
             && let Some(resident) = &self.resident
         {
             let (count, count_offset, records, budget) = resident.mirror_buffers();
-            debug_assert_eq!(budget, mirror_records);
+            debug_assert_eq!(budget, layout.mirror_records);
             encoder.copy_buffer_to_buffer(
                 count,
                 count_offset,
                 &readback.buffer,
-                mirror_offset as u64,
+                layout.mirror_count as u64,
                 4,
             );
             encoder.copy_buffer_to_buffer(
                 records,
                 0,
                 &readback.buffer,
-                mirror_offset as u64 + 16,
-                (mirror_records as usize * resident::MIRROR_RECORD_BYTES) as u64,
+                layout.mirror.start as u64,
+                layout.mirror.len() as u64,
             );
             let (records, offset, count) = resident.pick_records();
             encoder.copy_buffer_to_buffer(
                 records,
                 offset,
                 &readback.buffer,
-                picks_offset as u64,
+                layout.picks.start as u64,
                 u64::from(count) * 16,
             );
         }
         if let Some(query) = &self.timestamps {
-            encoder.resolve_query_set(query, 0..timestamp_count, &self.timestamp_resolve.buffer, 0);
+            encoder.resolve_query_set(
+                query,
+                0..timed_passes * 2,
+                &self.timestamp_resolve.buffer,
+                0,
+            );
             encoder.copy_buffer_to_buffer(
                 &self.timestamp_resolve.buffer,
                 0,
                 &readback.buffer,
-                readback_bytes as u64,
-                timestamp_bytes,
+                layout.timestamps.start as u64,
+                layout.timestamps.len() as u64,
             );
         }
         let submitted = Instant::now();
@@ -1058,7 +1068,7 @@ impl GpuTracer {
         let (sender, receiver) = mpsc::sync_channel(1);
         readback
             .buffer
-            .slice(0..readback_bytes as u64 + timestamp_bytes)
+            .slice(0..layout.timestamps.end as u64)
             .map_async(wgpu::MapMode::Read, move |result| {
                 let _ = sender.send(result);
             });
@@ -1068,11 +1078,7 @@ impl GpuTracer {
             submission,
             completion: std::sync::Mutex::new(receiver),
             submitted,
-            face_bytes: cpu_bytes,
-            picks,
-            mirror_records,
-            bytes: readback_bytes,
-            timestamp_bytes: timestamp_bytes as usize,
+            layout,
             samples,
             prepare_ms: self.last_prepare_ms,
             ready: false,
@@ -1088,11 +1094,7 @@ impl GpuTracer {
         let readback::Readback {
             buffer: readback,
             submitted,
-            face_bytes,
-            picks,
-            mirror_records,
-            bytes: readback_bytes,
-            timestamp_bytes,
+            layout,
             samples,
             prepare_ms,
             ..
@@ -1101,14 +1103,14 @@ impl GpuTracer {
         self.last_prepare_ms = prepare_ms;
         let view = readback
             .buffer
-            .slice(0..readback_bytes as u64 + timestamp_bytes as u64)
+            .slice(0..layout.timestamps.end as u64)
             .get_mapped_range()
             .expect("the buffer is mapped once map_async completes");
         self.last_snapshot_latency_ms = submitted.elapsed().as_secs_f32() * 1000.0;
         let timestamp_ms = if self.timestamps.is_some() {
             // Sum actual compute passes, not the gaps between encoders. Some
             // Metal devices cannot pair timestamps across separate passes.
-            view[readback_bytes..]
+            view[layout.timestamps]
                 .chunks_exact(16)
                 .map(|pair| {
                     let begin = u64::from_le_bytes(pair[..8].try_into().unwrap());
@@ -1130,7 +1132,7 @@ impl GpuTracer {
         for (face, bytes) in work
             .faces
             .iter_mut()
-            .zip(view[..face_bytes].chunks_exact(RESULT_BYTES))
+            .zip(view[layout.faces].chunks_exact(RESULT_BYTES))
         {
             let values: [f32; RESULT_BYTES / 4] = std::array::from_fn(|i| {
                 f32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap())
@@ -1162,13 +1164,12 @@ impl GpuTracer {
             face.custom_direct = read.custom_direct;
             face.updated_at = Some(submitted);
         }
-        let mirror_offset = face_bytes;
-        if picks > 0
+        if !layout.picks.is_empty()
             && let Some(resident) = &self.resident
         {
             let word = |at: usize| u32::from_le_bytes(view[at..at + 4].try_into().unwrap());
-            let count = word(mirror_offset).min(mirror_records) as usize;
-            for record in view[mirror_offset + 16..]
+            let count = word(layout.mirror_count).min(layout.mirror_records) as usize;
+            for record in view[layout.mirror]
                 .chunks_exact(resident::MIRROR_RECORD_BYTES)
                 .take(count)
             {
@@ -1204,12 +1205,10 @@ impl GpuTracer {
         }
         // This batch's picks, from their records (slot, revision tag, merged
         // count, incarnation): the merge marks a pick that raced a change.
-        if picks > 0
+        if !layout.picks.is_empty()
             && let Some(resident) = &mut self.resident
         {
-            let picks_offset =
-                mirror_offset + 16 + mirror_records as usize * resident::MIRROR_RECORD_BYTES;
-            for record in view[picks_offset..readback_bytes].chunks_exact(16) {
+            for record in view[layout.picks].chunks_exact(16) {
                 let word =
                     |i: usize| u32::from_le_bytes(record[i * 4..i * 4 + 4].try_into().unwrap());
                 let (slot, tag, incarnation) = (word(0), word(1), word(3));
