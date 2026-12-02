@@ -162,6 +162,7 @@ A run fails if GI publishes no view receipt within 120 seconds.
 | `live-cave` / `live-hallway` | 182 | Normal-world structures under live scheduling |
 | `lod` | 40 | Coarse geometry and receiver pressure during flight |
 | `overlook` | 70 | Travel, rise above terrain and hold on far-band faces |
+| `demand` | 32 | A demand fixture's fixed view against its fully loaded window |
 
 On macOS, each run records the process physical footprint (`footprint -p`, which
 includes Metal/GPU allocations on Apple silicon) every 2 s on its own thread:
@@ -304,6 +305,24 @@ every emitter off, so sunlight through the openings is the only light: there
 main reads .046/.069 (reference noise .0047; 25 deg is ~9% too bright, a
 gradual dimming no visibility flip reports), and world-cache flips
 (`experiment/cache-sun-flips`) read .019/.078.
+
+The `demand` profile judges GI's geometry demand on scenes where geometry the
+camera does not see decides its light (`src/demand_fixtures.rs`).
+`VOXEL_GI_SCENE` picks the fixture: `gi-cliff` (a cliff behind the camera
+shades the ground in view), `gi-cavern` (lit through shafts), `gi-canyon`,
+and the sealed, lamp-lit `gi-caves` and `gi-torus`, whose light is local.
+The profile holds the fixture's camera and captures at 5, 15 and 30 s.
+`VOXEL_GI_LAB_DEMAND` picks the arm:
+- unset, off: BVW keeps chunks in view and two chunks around the camera;
+- `1`, demand: BVW unloads chunks out of view, and the connector loads what
+  GI's rays ask for;
+- `window`, the reference: every chunk within the spawning distance spawns up
+  front, in view or not.
+
+`tools/demand_quality.py WINDOW label=RUN ...` compares each run's captures
+with the window run's at the same time (FLIP and luminance ratio) and prints
+GI's pages, packed geometry and coverage. Run the window twice: the second
+is the reference's noise. Results: `docs/demand-design.md`, "Lab fixtures".
 
 The `structures` profile stays in the normal world, moving its detached view at
 12/24 seconds and capturing at 10/22/45/60 seconds. It checks integration of the

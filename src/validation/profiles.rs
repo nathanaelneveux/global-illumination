@@ -25,6 +25,7 @@ pub(super) enum Profile {
     Stress,
     Lod,
     Overlook,
+    Demand,
 }
 
 /// `overlook` repeats a playtest that left far-band faces shimmering: walk
@@ -152,8 +153,9 @@ impl Profile {
             "stress" => Ok(Self::Stress),
             "lod" => Ok(Self::Lod),
             "overlook" => Ok(Self::Overlook),
+            "demand" => Ok(Self::Demand),
             _ => Err(format!(
-                "unknown validation profile {value:?}; choose gameplay, streaming, motion, house, house-edits, response, edits, tunnel, sources, cave, canyon, day-cycle, structures, hallway, live-cave, live-hallway, compare, stress, lod, or overlook"
+                "unknown validation profile {value:?}; choose gameplay, streaming, motion, house, house-edits, response, edits, tunnel, sources, cave, canyon, day-cycle, structures, hallway, live-cave, live-hallway, compare, stress, lod, overlook, or demand"
             )),
         }
     }
@@ -180,6 +182,7 @@ impl Profile {
             Self::Stress => "stress",
             Self::Lod => "lod",
             Self::Overlook => "overlook",
+            Self::Demand => "demand",
         }
     }
 
@@ -195,7 +198,7 @@ impl Profile {
             Self::Lod => 40.0,
             Self::Overlook => 70.0,
             Self::Streaming => 35.0,
-            Self::Motion => 32.0,
+            Self::Motion | Self::Demand => 32.0,
             Self::House => 90.0,
             Self::LiveCave | Self::LiveHallway => 182.0,
             Self::DayCycle => 183.0,
@@ -305,6 +308,14 @@ impl Profile {
                 (20.0, "lod-20s"),
                 (30.0, "lod-30s"),
                 (39.0, "lod-39s"),
+            ];
+        }
+        if self == Self::Demand {
+            // The original harness captured at 5 s; later ones show settling.
+            return &[
+                (5.0, "demand-5s"),
+                (15.0, "demand-15s"),
+                (30.0, "demand-30s"),
             ];
         }
         if self == Self::Canyon {
@@ -457,6 +468,7 @@ impl Profile {
                 | Self::Hallway
                 | Self::LiveCave
                 | Self::LiveHallway
+                | Self::Demand
         ) {
             if elapsed < 15.0 {
                 "startup"

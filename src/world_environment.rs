@@ -35,16 +35,20 @@ pub fn sky_color() -> Color {
 fn setup_lighting(mut commands: Commands) {
     let preset = crate::scene_presets::ScenePreset::current();
     let cave = preset == crate::scene_presets::ScenePreset::Cave;
-    let canyon = preset == crate::scene_presets::ScenePreset::Canyon;
+    // Demand fixtures are lit like the canyon: daylight.
+    let fixture = preset.fixture().is_some();
+    let canyon = preset == crate::scene_presets::ScenePreset::Canyon || fixture;
     if cave {
         commands.insert_resource(bevy_voxel_gi::VoxelGiEnvironment(
             crate::cave_scene::ENVIRONMENT,
         ));
     }
     if canyon {
-        commands.insert_resource(bevy_voxel_gi::VoxelGiEnvironment(
-            crate::canyon_scene::ENVIRONMENT,
-        ));
+        commands.insert_resource(bevy_voxel_gi::VoxelGiEnvironment(if fixture {
+            crate::demand_fixtures::ENVIRONMENT
+        } else {
+            crate::canyon_scene::ENVIRONMENT
+        }));
     }
     let cascade_shadow_config = CascadeShadowConfigBuilder {
         maximum_distance: terrain_view_distance(),
@@ -92,6 +96,9 @@ fn scene_sun_direction() -> Vec3 {
         crate::scene_presets::ScenePreset::Terrain => -Vec3::new(0.35, -0.8, 0.25),
         // The example's low sun, looking toward (-0.15, -0.1, 0.15).
         crate::scene_presets::ScenePreset::Lod => -Vec3::new(-0.15, -0.1, 0.15).normalize(),
+        crate::scene_presets::ScenePreset::Fixture(index) => {
+            crate::demand_fixtures::FIXTURES[index].sun_direction()
+        }
     }
 }
 

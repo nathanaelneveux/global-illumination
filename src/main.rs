@@ -4,6 +4,7 @@ mod assets;
 mod canyon_scene;
 mod cave_scene;
 mod chunk_colliders;
+mod demand_fixtures;
 mod gi_lab;
 mod lod_scene;
 mod player;
