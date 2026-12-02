@@ -367,7 +367,7 @@ Evidence:
   final image, 20 s later, was still 0.8% darker than with the bound.
 
 So switching the bound off is wrong. It needs a term from the face's side.
-These directions have not been tried yet:
+Three directions were proposed; the first was tried and failed (below):
 
 1. **Measured exposure.** Rays into unloaded space are excluded, not black. A
    load can only change a face through two routes:
@@ -392,3 +392,43 @@ Qualify any of these against the current rule on:
 
 The rate of late chunks does not depend on view-path cost. The cut depends on
 event geometry and per-sample variance, not on how many paths are traced.
+
+### Failed experiment: measured load exposure
+
+December 1, 2026. Built on a local branch and dropped. Headless `house` at
+2560x1440 on an Apple M4, against `51d4ffe`.
+
+Each face measured its *load exposure*: the share of its light that passed
+through undeclared space, carried through cached faces the way light is. The
+measurement was sound. Native tests read zero in a sealed furnace and one on
+an open floor. By direction, a room's faces pointed toward its only window.
+Two rules used it:
+
+- **One number per face, capping load changes,** never bound. The house is lit
+  through its windows, so its interior exposure is real, and the cap came out
+  as large as the distance bound. Held-page cuts were unchanged. It cost 2 to
+  3% of view paths per trace ms.
+- **Six world directions:** each load region was charged its distance bound
+  times the face's openness toward it.
+  - It removed the held page's cut and kept about 50% more history on return.
+  - But the second view went stale: about 1% darker 400 ms after the turn, and
+    still 0.5% darker 19 s later, in 5 of 5 runs.
+  - With openness forced to one, the second view was clean and the gain was
+    gone, so the direction factor caused both.
+  - A direction bin spreads a window across a whole direction. Streaming loads
+    the regions the faces' rays reached, through their openings, so exactly
+    those loads were charged a fraction of their change.
+
+**Accuracy.** Each corner was rendered as a settled reference: the camera held
+it for a whole run, with every chunk spawned up front. Against these
+references:
+- the current rule was more accurate than six directions at every capture,
+  held page included;
+- it also beat the distance curve, which cuts more, after the turn and on
+  return;
+- runs whose history had collapsed to a few hundred samples still scored close
+  to the current rule in a still image.
+
+So in `house` the bound's cuts are mostly warranted: lost history costs
+little, and stale light costs more. Motion and flicker were not measured. The
+other two directions were not tried.
