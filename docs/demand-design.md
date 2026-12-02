@@ -6,8 +6,9 @@ The belief design it replaces, with its results, is
 
 The fixture results here (cliff, cavern, canyon, caves, torus and
 `terrain-gi`, including the terrain timings) come from a private host's
-harness. They can't be rerun from this repository. The lab's results, such
-as `house`, can.
+harness. Its five fixture scenes run in the lab as the `demand` profile
+(`src/demand_fixtures.rs`), so their claims can be rerun here: see
+"Lab fixtures" at the end. `terrain-gi` and the host's own timings can't.
 
 ## What the belief prototype taught us
 
@@ -610,3 +611,40 @@ Open: fill hints for the lab's sky would declare that open space empty in
 one round (and also change how BVW spawns there); a `FarAway` plus demand
 arm would separate the extra pages' effect on the settled image from the
 unloading.
+
+## Lab fixtures (2026-12-01)
+
+The private host's five fixture scenes, ported to the lab with their cameras,
+suns and fill hints, run as the `demand` profile (`docs/validation.md`). GI
+`51d4ffe` with the lab's BVW connector, 2560x1440 offscreen, Apple M4,
+defaults, one run per arm. The window arm loads every chunk within the
+lab's ten-chunk spawning distance; a second window run gives its noise.
+Pages are the most GI held. FLIP is against the window at the same time.
+
+| Fixture | Pages: off / demand / window | FLIP at 5 s: off / demand / window repeat | At 30 s: demand / repeat |
+| --- | --- | --- | --- |
+| cliff, sun behind | 347 / 1,803 / 4,169 | 0.464 / 0.0058 / 0.0009 | 0.0015 / 0.0004 |
+| cavern lit through shafts | 332 / 770 / 4,169 | 0.266 / 0.021 / 0.013 | 0.014 / 0.009 |
+| canyon | 200 / 564 / 4,169 | 0.173 / 0.013 / 0.005 | 0.0049 / 0.0031 |
+| spaghetti caves, lamps | 396 / 500 / 4,169 | 0.027 / 0.036 / 0.025 | 0.011 / 0.010 |
+| narrow torus | 86 / 220 / 4,169 | 0.023 / 0.010 / 0.005 | 0.0046 / 0.0020 |
+
+- **Demand closes nearly the whole gap where unseen geometry decides the
+  light.** At 5 s it closes 99% of the off arm's gap to the reference on
+  the cliff, 97% on the cavern and 95% on the canyon. That's more than on the
+  private host at 5 s (98.8%, 80% and 76%). By 30 s the cavern and canyon
+  are within 1.6 times the reference's own noise, and the cliff is at FLIP
+  0.0015.
+- **Without demand the cliff's shadow is missing,** so the ground in view is
+  36% too bright. The cavern's floor reads 22% too bright: missing rock
+  reads as sky.
+- **It loads 14 to 43% of the window's pages** on those three, and 1.0 to
+  1.9 MB of packed geometry against 3.0 to 3.9 MB.
+- **The sealed fixtures differ from the private host's.** The lab's off arm
+  keeps only chunks in view and two around the camera, not a 16-chunk window,
+  so the torus reads 2% too bright without demand. Demand fixes that, with
+  134 more pages. In the caves, demand's 104 extra pages leave the 5 s capture
+  2% brighter and further from the reference than off. By 30 s both are
+  within 1.4 times the reference's noise.
+
+Raw runs: `target/gi-validation/demand-*` (untracked).

@@ -93,13 +93,22 @@ pub fn far_streaming() -> Option<u32> {
 /// Demand lab test: `VOXEL_GI_LAB_DEMAND=1` unloads chunks out of view, as
 /// BVW does by default, and has the connector follow GI's demand for the
 /// geometry its light still reaches. `VOXEL_GI_LAB_DEMAND=view` unloads
-/// out of view without demand, the control.
+/// out of view without demand, the control. `=window` is the reference
+/// (see [`lab_window`]).
 pub fn lab_demand() -> Option<bool> {
     match std::env::var("VOXEL_GI_LAB_DEMAND").as_deref() {
         Ok("1") => Some(true),
         Ok("view") => Some(false),
         _ => None,
     }
+}
+
+/// Demand's reference, `VOXEL_GI_LAB_DEMAND=window`: no demand, nothing
+/// unloaded, and every chunk within the spawning distance spawned up front,
+/// in view or not (BVW's `min_despawn_distance`), so all the geometry GI's
+/// light could reach is there from the start.
+pub fn lab_window() -> bool {
+    std::env::var("VOXEL_GI_LAB_DEMAND").is_ok_and(|value| value == "window")
 }
 
 /// Fog and shadow distance: the edge of what streams.
@@ -308,7 +317,20 @@ impl VoxelWorldConfig for PrototypeWorld {
     }
 
     fn min_despawn_distance(&self) -> u32 {
-        MIN_DESPAWN_DISTANCE
+        if lab_window() {
+            self.spawning_distance()
+        } else {
+            MIN_DESPAWN_DISTANCE
+        }
+    }
+
+    /// Demand fixtures say which rows are all rock or all air, as their
+    /// original host did: spawning rays and demand's lookahead pass empty
+    /// chunks without generating them.
+    fn chunk_fill_hint(&self, key: ChunkKey) -> FillHint<Self::MaterialIndex> {
+        self.scene
+            .fixture()
+            .map_or(FillHint::Unknown, |fixture| fixture.fill_hint(key))
     }
 
     /// Keep the chunks within reach loaded out of view, as BVW 0.17 did in

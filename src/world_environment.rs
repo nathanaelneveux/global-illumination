@@ -35,7 +35,8 @@ pub fn sky_color() -> Color {
 fn setup_lighting(mut commands: Commands) {
     let preset = crate::scene_presets::ScenePreset::current();
     let cave = preset == crate::scene_presets::ScenePreset::Cave;
-    let canyon = preset == crate::scene_presets::ScenePreset::Canyon;
+    // Demand fixtures are lit like the canyon: daylight.
+    let canyon = preset == crate::scene_presets::ScenePreset::Canyon || preset.fixture().is_some();
     if cave {
         commands.insert_resource(bevy_voxel_gi::VoxelGiEnvironment(
             crate::cave_scene::ENVIRONMENT,
@@ -92,6 +93,9 @@ fn scene_sun_direction() -> Vec3 {
         crate::scene_presets::ScenePreset::Terrain => -Vec3::new(0.35, -0.8, 0.25),
         // The example's low sun, looking toward (-0.15, -0.1, 0.15).
         crate::scene_presets::ScenePreset::Lod => -Vec3::new(-0.15, -0.1, 0.15).normalize(),
+        crate::scene_presets::ScenePreset::Fixture(index) => {
+            crate::demand_fixtures::FIXTURES[index].sun_direction()
+        }
     }
 }
 
