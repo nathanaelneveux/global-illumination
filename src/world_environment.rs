@@ -36,19 +36,16 @@ fn setup_lighting(mut commands: Commands) {
     let preset = crate::scene_presets::ScenePreset::current();
     let cave = preset == crate::scene_presets::ScenePreset::Cave;
     // Demand fixtures are lit like the canyon: daylight.
-    let fixture = preset.fixture().is_some();
-    let canyon = preset == crate::scene_presets::ScenePreset::Canyon || fixture;
+    let canyon = preset == crate::scene_presets::ScenePreset::Canyon || preset.fixture().is_some();
     if cave {
         commands.insert_resource(bevy_voxel_gi::VoxelGiEnvironment(
             crate::cave_scene::ENVIRONMENT,
         ));
     }
     if canyon {
-        commands.insert_resource(bevy_voxel_gi::VoxelGiEnvironment(if fixture {
-            crate::demand_fixtures::ENVIRONMENT
-        } else {
-            crate::canyon_scene::ENVIRONMENT
-        }));
+        commands.insert_resource(bevy_voxel_gi::VoxelGiEnvironment(
+            crate::canyon_scene::ENVIRONMENT,
+        ));
     }
     let cascade_shadow_config = CascadeShadowConfigBuilder {
         maximum_distance: terrain_view_distance(),

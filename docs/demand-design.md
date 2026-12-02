@@ -6,7 +6,7 @@ The belief design it replaces, with its results, is
 
 The fixture results here (cliff, cavern, canyon, caves, torus and
 `terrain-gi`, including the terrain timings) come from a private host's
-harness. Its five fixture scenes are now the lab's `demand` profile
+harness. Its five fixture scenes run in the lab as the `demand` profile
 (`src/demand_fixtures.rs`), so their claims can be rerun here: see
 "Lab fixtures" at the end. `terrain-gi` and the host's own timings can't.
 

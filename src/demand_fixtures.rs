@@ -19,6 +19,7 @@
 //!   is local: a waste control, where demand should load almost nothing.
 use bevy::prelude::*;
 use bevy_voxel_gi::{MaterialTransport, VoxelGiMaterials};
+use bevy_voxel_world::custom_meshing::CHUNK_SIZE_I;
 use bevy_voxel_world::prelude::{ChunkKey, FillHint, WorldVoxel};
 use noiz::prelude::{Noise, SampleableFor, ScalableNoise, SeedableNoise, common_noise};
 use std::sync::OnceLock;
@@ -87,11 +88,8 @@ pub static FIXTURES: [Fixture; 5] = [
 /// The index in [`FIXTURES`] of the fixture `VOXEL_GI_SCENE` names, if it
 /// names one.
 pub fn selected() -> Option<usize> {
-    static SELECTED: OnceLock<Option<usize>> = OnceLock::new();
-    *SELECTED.get_or_init(|| {
-        let key = std::env::var("VOXEL_GI_SCENE").ok()?;
-        FIXTURES.iter().position(|f| f.key == key)
-    })
+    let key = std::env::var("VOXEL_GI_SCENE").ok()?;
+    FIXTURES.iter().position(|f| f.key == key)
 }
 
 impl Fixture {
@@ -101,8 +99,8 @@ impl Fixture {
 
     /// BVW's fill hint for a chunk at any level: uniform rows only.
     pub fn fill_hint(&self, key: ChunkKey) -> FillHint<u8> {
-        let size = (bevy_voxel_world::custom_meshing::CHUNK_SIZE_I) << key.lod_level;
-        let low = key.position.y * bevy_voxel_world::custom_meshing::CHUNK_SIZE_I;
+        let size = CHUNK_SIZE_I << key.lod_level;
+        let low = key.position.y * CHUNK_SIZE_I;
         (self.uniform_rows)(low, low + size - 1).map_or(FillHint::Unknown, FillHint::Uniform)
     }
 
@@ -111,9 +109,6 @@ impl Fixture {
         -self.sun.normalize()
     }
 }
-
-/// Daylight sky, as the canyon's.
-pub const ENVIRONMENT: Vec3 = Vec3::new(0.25, 0.4, 0.7);
 
 /// Neutral stone and grass, the lab's brick, and its emissive block as the
 /// lamps.

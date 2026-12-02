@@ -407,31 +407,29 @@ pub(super) fn run_validation(
             | Profile::Demand
     ) && !run.cave_camera_initialized
     {
-        let fixture = crate::scene_presets::ScenePreset::current().fixture();
-        if profile == Profile::Demand && fixture.is_none() {
-            let reason = "The demand profile needs a fixture: VOXEL_GI_SCENE=gi-canyon, gi-cliff, gi-cavern, gi-caves or gi-torus.";
-            error!(reason);
-            evidence.fail(reason);
-            commands.write_message(AppExit::error());
-            return;
-        }
-        let (eye, target, fov) =
-            if let Some(fixture) = fixture.filter(|_| profile == Profile::Demand) {
-                (fixture.camera.0, fixture.camera.1, 65.)
-            } else if profile == Profile::LiveHallway {
-                // Interior view beside the lamp, looking toward the dark end.
-                let eye = crate::structures::hallway::SOURCE.as_vec3() + Vec3::new(2.5, 1.62, 0.5);
-                (eye, eye + Vec3::new(64., -1., 0.), 65.)
-            } else if profile == Profile::LiveCave {
-                (Vec3::new(47., -11.4, -18.), Vec3::new(76., -17., -34.), 65.)
-            } else if profile == Profile::Hallway {
-                crate::structures::hallway::overview()
-            } else if matches!(profile, Profile::Canyon | Profile::DayCycle) {
-                (crate::canyon_scene::EYE, crate::canyon_scene::TARGET, 65.)
-            } else {
-                let (eye, target) = cave::view();
-                (eye, target, 65.)
+        let (eye, target, fov) = if profile == Profile::Demand {
+            let Some(fixture) = crate::scene_presets::ScenePreset::current().fixture() else {
+                let reason = "The demand profile needs a fixture: VOXEL_GI_SCENE=gi-canyon, gi-cliff, gi-cavern, gi-caves or gi-torus.";
+                error!(reason);
+                evidence.fail(reason);
+                commands.write_message(AppExit::error());
+                return;
             };
+            (fixture.camera.0, fixture.camera.1, 65.)
+        } else if profile == Profile::LiveHallway {
+            // Interior view beside the lamp, looking toward the dark end.
+            let eye = crate::structures::hallway::SOURCE.as_vec3() + Vec3::new(2.5, 1.62, 0.5);
+            (eye, eye + Vec3::new(64., -1., 0.), 65.)
+        } else if profile == Profile::LiveCave {
+            (Vec3::new(47., -11.4, -18.), Vec3::new(76., -17., -34.), 65.)
+        } else if profile == Profile::Hallway {
+            crate::structures::hallway::overview()
+        } else if matches!(profile, Profile::Canyon | Profile::DayCycle) {
+            (crate::canyon_scene::EYE, crate::canyon_scene::TARGET, 65.)
+        } else {
+            let (eye, target) = cave::view();
+            (eye, target, 65.)
+        };
         player.translation = eye - Vec3::Y * 1.62;
         for camera in &cameras {
             commands
@@ -873,11 +871,12 @@ pub(super) fn run_validation(
             crate::scene_presets::ScenePreset::Lod => "bvw noise_terrain_lod",
             crate::scene_presets::ScenePreset::Fixture(index) => crate::demand_fixtures::FIXTURES[index].key,
         },
-        // The connector's demand arm (`VOXEL_GI_LAB_DEMAND`): off, gi (follows
-        // demand, unloads out of view), view (unloads, no demand) or window
-        // (everything in reach spawned up front, the reference).
-        "demand": if crate::terrain::lab_window() { "window" } else {
-            match crate::terrain::lab_demand() { Some(true) => "gi", Some(false) => "view", None => "off" }
+        // The connector's demand arm, `VOXEL_GI_LAB_DEMAND`.
+        "demand": match (crate::terrain::lab_window(), crate::terrain::lab_demand()) {
+            (true, _) => "window",
+            (false, Some(true)) => "gi",
+            (false, Some(false)) => "view",
+            (false, None) => "off",
         },
         "house_only_control": crate::structures::showcase::validation_house_only(),
         "cache_handoff": handoff::enabled(run.profile),
